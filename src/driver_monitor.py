@@ -1,4 +1,4 @@
-"""Integrated Phase 1 monitor. Run from the project root."""
+"""Integrated Phase 1 + Phase 2 monitor. Run from the project root."""
 import time
 import cv2
 import mediapipe as mp
@@ -7,6 +7,9 @@ from drowsiness_test import (create_landmarker, calculate_ear, draw_ear_indicato
                              DROWSY_CONSECUTIVE_FRAMES)
 from head_pose import estimate_head_pose
 from calibration import StartupCalibration, DistractionDetector, CALIBRATION_SECONDS
+from behavior_classifier import CabinPerception, BehaviorClassifier, build_driver_zone
+
+YOLO_EVERY_N_FRAMES = 3
 
 
 def run_driver_monitor(camera_index=0, width=640, height=480):
@@ -16,7 +19,11 @@ def run_driver_monitor(camera_index=0, width=640, height=480):
     landmarker = None
     calibration = StartupCalibration()
     distraction = DistractionDetector()
+    perception = CabinPerception(model_name="yolov8n.pt", conf_threshold=0.45, imgsz=480)
+    classifier = BehaviorClassifier()
     closed_frames = 0
+    frame_count = 0
+    last_yolo = (None, 0.0, False, [], False)
     last_timestamp = -1
     previous = time.monotonic()
     fps = 0.0
@@ -40,11 +47,11 @@ def run_driver_monitor(camera_index=0, width=640, height=480):
             last_timestamp = timestamp
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp)
+            landmarks = result.face_landmarks[0] if result.face_landmarks else None
             ear = None
             angles = None
             relative = None
-            if result.face_landmarks:
-                landmarks = result.face_landmarks[0]
+            if landmarks is not None:
                 right, rp = calculate_ear(landmarks, RIGHT_EYE_INDICES, w, h)
                 left, lp = calculate_ear(landmarks, LEFT_EYE_INDICES, w, h)
                 ear = (right + left) / 2
@@ -52,9 +59,9 @@ def run_driver_monitor(camera_index=0, width=640, height=480):
                 if pose is not None:
                     angles, nose, tip = pose
                     cv2.line(frame, nose, tip, (255, 180, 0), 2, cv2.LINE_AA)
-                color = (0, 0, 255) if calibration.ready and ear < calibration.ear_threshold else (0, 255, 0)
-                draw_ear_indicators(frame, rp, color)
-                draw_ear_indicators(frame, lp, color)
+                ear_color = (0, 0, 255) if calibration.ready and ear < calibration.ear_threshold else (0, 255, 0)
+                draw_ear_indicators(frame, rp, ear_color)
+                draw_ear_indicators(frame, lp, ear_color)
             if not calibration.ready:
                 calibration.update(now, ear if ear is not None else float('nan'), angles)
             drowsy = False
@@ -68,18 +75,45 @@ def run_driver_monitor(camera_index=0, width=640, height=480):
                 if angles is not None:
                     relative = calibration.relative_angles(angles)
                 distracted = distraction.update(now, relative)
-            if not calibration.ready:
+
+            frame_count += 1
+            driver_zone = build_driver_zone(landmarks, w, h)
+            if frame_count % YOLO_EVERY_N_FRAMES == 0:
+                last_yolo = perception.detect(frame, driver_zone)
+            obj_behavior, obj_conf, child_detected, obj_boxes, person_detected = last_yolo
+
+            for (x1, y1, x2, y2), label, bgr in obj_boxes:
+                cv2.rectangle(frame, (x1, y1), (x2, y2), bgr, 2)
+                cv2.putText(frame, label, (x1, max(20, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, bgr, 2)
+
+            state, conf, alert_on = classifier.classify(
+                now=now,
+                calibrated=calibration.ready,
+                face_detected=landmarks is not None,
+                person_detected=person_detected,
+                drowsy=drowsy,
+                distracted=distracted,
+                obj_behavior=obj_behavior,
+                obj_conf=obj_conf,
+                child_detected=child_detected,
+            )
+
+            if state == 'Calibrating':
                 status = 'CALIBRATING: look ahead, eyes open'
                 color = (0, 130, 190)
-            elif drowsy or distracted:
-                status = 'ALERT: ' + ' + '.join(s for s, flag in [('DROWSINESS', drowsy), ('DISTRACTION', distracted)] if flag)
+            elif state == 'No Driver':
+                status = 'CABIN: No Driver detected'
+                color = (0, 130, 190)
+            elif alert_on:
+                status = f'ALERT: {state} (conf: {conf:.2f})'
                 color = (0, 0, 210)
             elif ear is None or angles is None:
-                status = 'MONITORING LIMITED: face/pose unavailable'
+                status = f'STATE: {state} (limited face/pose)'
                 color = (0, 130, 190)
             else:
-                status = 'STATUS: no alert detected'
+                status = f'STATE: {state} | ALERT: OFF'
                 color = (0, 150, 0)
+
             ear_text = '--' if ear is None else f'{ear:.3f}'
             threshold = '--' if not calibration.ready else f'{calibration.ear_threshold:.3f}'
             lines = [f'FPS: {fps:.1f}', f'EAR: {ear_text} | Threshold: {threshold}',
@@ -96,14 +130,16 @@ def run_driver_monitor(camera_index=0, width=640, height=480):
                 cv2.putText(frame, line, (15, 29+23*i), cv2.FONT_HERSHEY_SIMPLEX, .48, (230, 230, 230), 1, cv2.LINE_AA)
             cv2.rectangle(frame, (0, h-36), (w, h), color, -1)
             cv2.putText(frame, status, (10, h-12), cv2.FONT_HERSHEY_SIMPLEX, .55, (255,255,255), 1, cv2.LINE_AA)
-            cv2.imshow('DMS - Phase 1', frame)
+            cv2.imshow('DMS - Monitor', frame)
             key = cv2.waitKey(1) & 0xFF
             if key == ord('q'):
                 break
             if key == ord('r'):
                 calibration.reset()
                 distraction = DistractionDetector()
+                classifier = BehaviorClassifier()
                 closed_frames = 0
+                last_yolo = (None, 0.0, False, [], False)
     finally:
         if landmarker is not None:
             landmarker.close()

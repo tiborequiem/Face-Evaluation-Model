@@ -111,3 +111,17 @@ Unit tests verify head pose estimation, calibration convergence, motion rejectio
 ```bash
 python -m unittest discover -s tests -v
 ```
+## 🧩 Phase 2 Additions: Object Perception & State Arbitration
+
+- **YOLOv8 Object & Cabin Perception (`src/behavior_classifier.py`)**
+  - Added `CabinPerception` using `ultralytics` (`yolov8n.pt`) to detect `cell phone` (`Using Phone`), `bottle` / `wine glass` / `cup` (`Drinking`), food and utensil classes (`Eating`), and `person` detections.
+  - Added `build_driver_zone` and bounding-box overlap checks so phone, drink, and food detections only trigger when near the driver's face and upper torso rather than anywhere in the background.
+  - Added cabin heuristics for `No Driver` after sustained absence of face and person detections, and `Possible Child` when a secondary, noticeably smaller `person` box appears alongside the primary occupant.
+- **Unified State Arbitration (`BehaviorClassifier` in `src/behavior_classifier.py`)**
+  - Added priority-based conflict resolution across cabin/calibration status and active behaviors (`Drowsy`, `Using Phone`, `Distracted`, `Eating`, `Drinking`, `Possible Child`, `Normal`) to output a single state, confidence score, and alert flag.
+- **Integrated Monitor Updates (`src/driver_monitor.py`)**
+  - Connected `CabinPerception`, `BehaviorClassifier`, and `build_driver_zone` into the main loop while preserving Phase 1 calibration, EAR drowsiness tracking, and relative head-pose distraction checks.
+  - Throttled YOLOv8 inference to run every `YOLO_EVERY_N_FRAMES` frames (`3` by default) for smoother CPU frame rates, drawing bounding boxes/labels and showing the active state, confidence, and alert status on the HUD.
+  - Reset classifier and cached object detections when recalibrating (`R`).
+- **Reusable Prompt Storage (`prompts/`)**
+  - Added a `prompts/` folder workflow for storing and reusing project prompts.
