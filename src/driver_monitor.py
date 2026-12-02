@@ -28,16 +28,9 @@ YOLO_EVERY_N_FRAMES = 3
 DROWSY_ALIASES = {"drowsy", "drowsiness", "sleepy", "eyes_closed", "fatigue"}
 
 
-def normalize_behavior_state(state: str, ear: float | None, ear_threshold: float | None) -> str:
+def normalize_behavior_state(state: str) -> str:
     cleaned = (state or "Normal").strip()
     if cleaned.lower() in DROWSY_ALIASES:
-        return "Drowsy"
-    if (
-        ear is not None
-        and ear_threshold is not None
-        and ear < ear_threshold
-        and cleaned == "Normal"
-    ):
         return "Drowsy"
     return cleaned
 
@@ -56,6 +49,7 @@ def run_driver_monitor(camera_index=0, width=640, height=480, log_every_n_frames
     logger = CsvEventLogger()
 
     closed_frames = 0
+    was_calibrated = False
     frame_count = 0
     last_yolo = (None, 0.0, False, [], False)
     last_timestamp = -1
@@ -68,7 +62,8 @@ def run_driver_monitor(camera_index=0, width=640, height=480, log_every_n_frames
             print("Error: unable to access camera.")
             return
         landmarker = create_landmarker()
-        print(f"Logging session {logger.session_id} to {logger.file_path}")
+        print(f"Session ID: {logger.session_id}")
+        print(f"Logging to: {logger.file_path}")
 
         while True:
             ok, frame = cap.read()
@@ -107,9 +102,15 @@ def run_driver_monitor(camera_index=0, width=640, height=480, log_every_n_frames
                 draw_ear_indicators(frame, rp, ear_color)
                 draw_ear_indicators(frame, lp, ear_color)
 
-            if calibration.ready and calibration.ear_threshold is not None:
+            if calibration.ready and not was_calibrated:
+                was_calibrated = True
+                if calibration.ear_threshold is not None:
+                    blink_counter.ear_threshold = calibration.ear_threshold
+                blink_counter.reset(now)
+            elif calibration.ready and calibration.ear_threshold is not None:
                 blink_counter.ear_threshold = calibration.ear_threshold
-            blink_stats = blink_counter.update(ear, now=now)
+
+            blink_stats = blink_counter.update(ear, now=now) if calibration.ready else blink_counter.update(None, now=now)
 
             if not calibration.ready:
                 calibration.update(now, ear if ear is not None else float("nan"), angles)
@@ -150,11 +151,7 @@ def run_driver_monitor(camera_index=0, width=640, height=480, log_every_n_frames
                 child_detected=child_detected,
             )
 
-            active_thresh = calibration.ear_threshold if calibration.ready else blink_counter.ear_threshold
-            state = normalize_behavior_state(raw_state, ear, active_thresh)
-            if state == "Drowsy" and not alert_on:
-                alert_on = True
-                conf = max(conf, 0.90)
+            state = normalize_behavior_state(raw_state)
 
             sound_fired = False
             if calibration.ready:
@@ -183,8 +180,8 @@ def run_driver_monitor(camera_index=0, width=640, height=480, log_every_n_frames
                 status = "CALIBRATING: look ahead, eyes open"
                 color = (0, 130, 190)
             elif state == "No Driver":
-                status = "CABIN: No Driver detected"
-                color = (0, 130, 190)
+                status = "ALERT: NO DRIVER DETECTED!"
+                color = (0, 0, 220)
             elif alert_on or sound_fired:
                 status = f"ALERT: {state} (conf: {conf:.2f})"
                 color = (0, 0, 210)
@@ -199,7 +196,7 @@ def run_driver_monitor(camera_index=0, width=640, height=480, log_every_n_frames
             threshold = "--" if not calibration.ready else f"{calibration.ear_threshold:.3f}"
             sound_status = last_sound_state if last_sound_state else "Ready"
             lines = [
-                f"FPS: {fps:.1f}",
+                f"Session: {logger.session_id} | FPS: {fps:.1f}",
                 f"EAR: {ear_text} | Threshold: {threshold}",
                 f"Closed frames: {closed_frames}/{DROWSY_CONSECUTIVE_FRAMES}",
                 f"Blinks/min: {blink_stats.bpm:.1f} ({blink_stats.total_blinks_in_window}) | Sound: {sound_status}",
@@ -248,8 +245,10 @@ def run_driver_monitor(camera_index=0, width=640, height=480, log_every_n_frames
                 break
             if key == ord("r"):
                 calibration.reset()
+                was_calibrated = False
                 distraction = DistractionDetector()
                 classifier = BehaviorClassifier()
+                blink_counter.reset(now)
                 closed_frames = 0
                 last_sound_state = None
                 last_yolo = (None, 0.0, False, [], False)
@@ -260,6 +259,10 @@ def run_driver_monitor(camera_index=0, width=640, height=480, log_every_n_frames
             landmarker.close()
         cap.release()
         cv2.destroyAllWindows()
+        print(f"\nSession ID : {logger.session_id}")
+        print(f"CSV log    : {logger.file_path}")
+        print(f"Report cmd : ./.venv/bin/python src/milestone_2_5_dashboard.py --csv {logger.file_path} --out reports")
+        print("Or latest  : ./.venv/bin/python src/milestone_2_5_dashboard.py --latest --out reports")
 
 
 if __name__ == "__main__":

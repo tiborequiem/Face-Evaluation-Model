@@ -89,7 +89,11 @@ python src/driver_monitor.py
 ### 2. Session Analysis & Visualization Dashboard
 After recording a session CSV in `logs/`, generate charts (`behavior_distribution.png`, `time_patterns.png`) and reports (`session_report.json`, `session_report.md`):
 ```bash
-./.venv/bin/python src/milestone_2_5_dashboard.py --csv logs/events_<session_id>.csv --out reports
+# Automatically pick the newest session in logs/:
+./.venv/bin/python src/milestone_2_5_dashboard.py --latest --out reports
+
+# Or target a specific Session ID (shown on screen and printed on exit):
+./.venv/bin/python src/milestone_2_5_dashboard.py --session <session_id> --out reports
 ```
 
 ### 3. Standalone Test Units

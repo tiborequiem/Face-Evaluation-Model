@@ -8,6 +8,7 @@ EAT_CLASS_IDS = {42, 43, 44, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55}  # utensils
 PERSON_CLASS_ID = 0
 
 NO_DRIVER_SECONDS = 1.5
+NO_FACE_SECONDS = 2.0
 CHILD_AREA_RATIO_MAX = 0.45  # Secondary person box much smaller than primary driver box
 
 
@@ -111,6 +112,7 @@ class BehaviorClassifier:
 
     def __init__(self):
         self.no_person_since = None
+        self.no_face_since = None
 
     def classify(
         self,
@@ -124,16 +126,24 @@ class BehaviorClassifier:
         obj_conf,
         child_detected,
     ):
+        if not calibrated:
+            self.no_person_since = None
+            self.no_face_since = None
+            return "Calibrating", 0.0, False
+
         if not person_detected and not face_detected:
             if self.no_person_since is None:
                 self.no_person_since = now
             if (now - self.no_person_since) >= NO_DRIVER_SECONDS:
-                return "No Driver", 0.90, False
+                return "No Driver", 0.95, True
         else:
             self.no_person_since = None
 
-        if not calibrated:
-            return "Calibrating", 0.0, False
+        if not face_detected:
+            if self.no_face_since is None:
+                self.no_face_since = now
+        else:
+            self.no_face_since = None
 
         if drowsy:
             return "Drowsy", 0.92, True
@@ -141,6 +151,8 @@ class BehaviorClassifier:
             return "Using Phone", round(obj_conf, 2), True
         if distracted:
             return "Distracted", 0.88, True
+        if self.no_face_since is not None and (now - self.no_face_since) >= NO_FACE_SECONDS:
+            return "No Driver", 0.90, True
         if obj_behavior in ("Eating", "Drinking"):
             return obj_behavior, round(obj_conf, 2), True
         if child_detected:

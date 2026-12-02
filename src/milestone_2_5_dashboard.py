@@ -246,15 +246,53 @@ def run_dashboard(
     return report
 
 
+def resolve_csv_path(
+    csv_path: Optional[Path] = None,
+    session_id: Optional[str] = None,
+    use_latest: bool = False,
+    log_dir: Path = Path("logs"),
+) -> Path:
+    if csv_path is not None:
+        return csv_path
+
+    if session_id:
+        exact = log_dir / f"events_{session_id}.csv"
+        if exact.exists():
+            return exact
+        matches = sorted(log_dir.glob(f"events_*{session_id}*.csv"))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(f"Multiple log files matched '{session_id}': {[m.name for m in matches]}")
+        raise FileNotFoundError(f"No CSV log found for session '{session_id}' in {log_dir}")
+
+    if use_latest:
+        files = sorted(log_dir.glob("events_*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not files:
+            raise FileNotFoundError(f"No session CSV files found in {log_dir}")
+        return files[0]
+
+    raise ValueError("Provide --csv <path>, --session <id>, or --latest.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Milestone 2.5 Statistical & Visualization Dashboard")
-    parser.add_argument("--csv", required=True, type=Path, help="Path to logged events CSV")
+    parser.add_argument("--csv", default=None, type=Path, help="Path to logged events CSV")
+    parser.add_argument("--session", default=None, type=str, help="Session ID (full or unique suffix)")
+    parser.add_argument("--latest", action="store_true", help="Use the most recent CSV file in logs/")
+    parser.add_argument("--log-dir", default=Path("logs"), type=Path, help="Directory holding session CSV logs")
     parser.add_argument("--out", default=Path("reports"), type=Path, help="Output report directory")
     parser.add_argument("--truth-col", default=None, type=str, help="Optional ground-truth column name")
     parser.add_argument("--bucket", default="10s", type=str, help="Time bucket size (e.g., 10s, 1min)")
     args = parser.parse_args()
 
-    report = run_dashboard(args.csv, args.out, truth_col=args.truth_col, bucket_freq=args.bucket)
+    target_csv = resolve_csv_path(
+        csv_path=args.csv,
+        session_id=args.session,
+        use_latest=args.latest,
+        log_dir=args.log_dir,
+    )
+    report = run_dashboard(target_csv, args.out, truth_col=args.truth_col, bucket_freq=args.bucket)
     print(json.dumps(report, indent=2))
 
 
