@@ -1,18 +1,47 @@
-"""Integrated Phase 1 + Phase 2 monitor. Run from the project root."""
+"""Integrated Phase 1 + Phase 2 monitor with alerts and CSV logging. Run from the project root."""
+from pathlib import Path
+import sys
 import time
 import cv2
 import mediapipe as mp
-from drowsiness_test import (create_landmarker, calculate_ear, draw_ear_indicators,
-                             RIGHT_EYE_INDICES, LEFT_EYE_INDICES,
-                             DROWSY_CONSECUTIVE_FRAMES)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from drowsiness_test import (
+    create_landmarker,
+    calculate_ear,
+    draw_ear_indicators,
+    RIGHT_EYE_INDICES,
+    LEFT_EYE_INDICES,
+    DROWSY_CONSECUTIVE_FRAMES,
+)
 from head_pose import estimate_head_pose
 from calibration import StartupCalibration, DistractionDetector, CALIBRATION_SECONDS
 from behavior_classifier import CabinPerception, BehaviorClassifier, build_driver_zone
+from milestone_2_3_alerts import RollingBlinkCounter, NonBlockingAudioAlert
+from milestone_2_4_logger import CsvEventLogger
 
 YOLO_EVERY_N_FRAMES = 3
+DROWSY_ALIASES = {"drowsy", "drowsiness", "sleepy", "eyes_closed", "fatigue"}
 
 
-def run_driver_monitor(camera_index=0, width=640, height=480):
+def normalize_behavior_state(state: str, ear: float | None, ear_threshold: float | None) -> str:
+    cleaned = (state or "Normal").strip()
+    if cleaned.lower() in DROWSY_ALIASES:
+        return "Drowsy"
+    if (
+        ear is not None
+        and ear_threshold is not None
+        and ear < ear_threshold
+        and cleaned == "Normal"
+    ):
+        return "Drowsy"
+    return cleaned
+
+
+def run_driver_monitor(camera_index=0, width=640, height=480, log_every_n_frames=5):
     cap = cv2.VideoCapture(camera_index)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
@@ -21,33 +50,46 @@ def run_driver_monitor(camera_index=0, width=640, height=480):
     distraction = DistractionDetector()
     perception = CabinPerception(model_name="yolov8n.pt", conf_threshold=0.45, imgsz=480)
     classifier = BehaviorClassifier()
+    blink_counter = RollingBlinkCounter(ear_threshold=0.21)
+    audio_alert = NonBlockingAudioAlert()
+    logger = CsvEventLogger()
+
     closed_frames = 0
     frame_count = 0
     last_yolo = (None, 0.0, False, [], False)
     last_timestamp = -1
     previous = time.monotonic()
     fps = 0.0
+    last_sound_state = None
+
     try:
         if not cap.isOpened():
-            print('Error: unable to access camera.')
+            print("Error: unable to access camera.")
             return
         landmarker = create_landmarker()
+        print(f"Logging session {logger.session_id} to {logger.file_path}")
+
         while True:
             ok, frame = cap.read()
             if not ok or frame is None:
-                print('Warning: camera frame unavailable.')
+                print("Warning: camera frame unavailable.")
                 break
+
             h, w = frame.shape[:2]
             now = time.monotonic()
             delta = now - previous
             previous = now
             if delta > 0:
                 fps = 1 / delta if fps == 0 else 0.9 * fps + 0.1 / delta
+
             timestamp = max(last_timestamp + 1, int(now * 1000))
             last_timestamp = timestamp
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp)
+            result = landmarker.detect_for_video(
+                mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp
+            )
             landmarks = result.face_landmarks[0] if result.face_landmarks else None
+
             ear = None
             angles = None
             relative = None
@@ -59,11 +101,18 @@ def run_driver_monitor(camera_index=0, width=640, height=480):
                 if pose is not None:
                     angles, nose, tip = pose
                     cv2.line(frame, nose, tip, (255, 180, 0), 2, cv2.LINE_AA)
-                ear_color = (0, 0, 255) if calibration.ready and ear < calibration.ear_threshold else (0, 255, 0)
+                active_thresh = calibration.ear_threshold if calibration.ready else blink_counter.ear_threshold
+                ear_color = (0, 0, 255) if ear < active_thresh else (0, 255, 0)
                 draw_ear_indicators(frame, rp, ear_color)
                 draw_ear_indicators(frame, lp, ear_color)
+
+            if calibration.ready and calibration.ear_threshold is not None:
+                blink_counter.ear_threshold = calibration.ear_threshold
+            blink_stats = blink_counter.update(ear, now=now)
+
             if not calibration.ready:
-                calibration.update(now, ear if ear is not None else float('nan'), angles)
+                calibration.update(now, ear if ear is not None else float("nan"), angles)
+
             drowsy = False
             distracted = False
             if calibration.ready:
@@ -84,9 +133,11 @@ def run_driver_monitor(camera_index=0, width=640, height=480):
 
             for (x1, y1, x2, y2), label, bgr in obj_boxes:
                 cv2.rectangle(frame, (x1, y1), (x2, y2), bgr, 2)
-                cv2.putText(frame, label, (x1, max(20, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, bgr, 2)
+                cv2.putText(
+                    frame, label, (x1, max(20, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, bgr, 2
+                )
 
-            state, conf, alert_on = classifier.classify(
+            raw_state, conf, alert_on = classifier.classify(
                 now=now,
                 calibrated=calibration.ready,
                 face_detected=landmarks is not None,
@@ -98,54 +149,117 @@ def run_driver_monitor(camera_index=0, width=640, height=480):
                 child_detected=child_detected,
             )
 
-            if state == 'Calibrating':
-                status = 'CALIBRATING: look ahead, eyes open'
+            active_thresh = calibration.ear_threshold if calibration.ready else blink_counter.ear_threshold
+            state = normalize_behavior_state(raw_state, ear, active_thresh)
+            if state == "Drowsy" and not alert_on:
+                alert_on = True
+                conf = max(conf, 0.90)
+
+            sound_fired = False
+            if calibration.ready:
+                sound_fired = audio_alert.trigger(state, now=now)
+                if not sound_fired and blink_stats.subtle_fatigue and state == "Normal":
+                    sound_fired = audio_alert.trigger("SubtleFatigue", now=now)
+                if sound_fired:
+                    last_sound_state = state if state != "Normal" else "SubtleFatigue"
+
+            should_log = (
+                alert_on
+                or sound_fired
+                or state != "Normal"
+                or (frame_count % max(1, log_every_n_frames) == 0)
+            )
+            if should_log:
+                logger.log_event(
+                    behavior=state,
+                    ear=ear,
+                    head_pose=relative if relative is not None else angles,
+                    confidence=conf,
+                    alert=alert_on or sound_fired,
+                )
+
+            if state == "Calibrating":
+                status = "CALIBRATING: look ahead, eyes open"
                 color = (0, 130, 190)
-            elif state == 'No Driver':
-                status = 'CABIN: No Driver detected'
+            elif state == "No Driver":
+                status = "CABIN: No Driver detected"
                 color = (0, 130, 190)
-            elif alert_on:
-                status = f'ALERT: {state} (conf: {conf:.2f})'
+            elif alert_on or sound_fired:
+                status = f"ALERT: {state} (conf: {conf:.2f})"
                 color = (0, 0, 210)
             elif ear is None or angles is None:
-                status = f'STATE: {state} (limited face/pose)'
+                status = f"STATE: {state} (limited face/pose)"
                 color = (0, 130, 190)
             else:
-                status = f'STATE: {state} | ALERT: OFF'
+                status = f"STATE: {state} | ALERT: OFF"
                 color = (0, 150, 0)
 
-            ear_text = '--' if ear is None else f'{ear:.3f}'
-            threshold = '--' if not calibration.ready else f'{calibration.ear_threshold:.3f}'
-            lines = [f'FPS: {fps:.1f}', f'EAR: {ear_text} | Threshold: {threshold}',
-                     f'Closed frames: {closed_frames}/{DROWSY_CONSECUTIVE_FRAMES}']
+            ear_text = "--" if ear is None else f"{ear:.3f}"
+            threshold = "--" if not calibration.ready else f"{calibration.ear_threshold:.3f}"
+            sound_status = last_sound_state if last_sound_state else "Ready"
+            lines = [
+                f"FPS: {fps:.1f}",
+                f"EAR: {ear_text} | Threshold: {threshold}",
+                f"Closed frames: {closed_frames}/{DROWSY_CONSECUTIVE_FRAMES}",
+                f"Blinks/min: {blink_stats.bpm:.1f} ({blink_stats.total_blinks_in_window}) | Sound: {sound_status}",
+            ]
             shown = relative if relative is not None else angles
-            lines.append('Pose: unavailable' if shown is None else
-                         f'Pitch: {shown[0]:.1f}  Yaw: {shown[1]:.1f}  Roll: {shown[2]:.1f}')
-            lines.append('Pose relative to baseline' if relative is not None else 'Raw pose (degrees)')
+            lines.append(
+                "Pose: unavailable"
+                if shown is None
+                else f"Pitch: {shown[0]:.1f}  Yaw: {shown[1]:.1f}  Roll: {shown[2]:.1f}"
+            )
+            lines.append("Pose relative to baseline" if relative is not None else "Raw pose (degrees)")
             if not calibration.ready:
-                lines.append(f'Calibration: {min(calibration.elapsed, CALIBRATION_SECONDS):.1f}/5 s | {len(calibration.samples)} samples')
-            lines.append('Q: quit | R: recalibrate')
-            cv2.rectangle(frame, (8, 8), (min(w-1, 470), 15+23*len(lines)), (0, 0, 0), -1)
+                lines.append(
+                    f"Calibration: {min(calibration.elapsed, CALIBRATION_SECONDS):.1f}/5 s | {len(calibration.samples)} samples"
+                )
+            lines.append("Q: quit | R: recalibrate")
+
+            cv2.rectangle(frame, (8, 8), (min(w - 1, 500), 15 + 23 * len(lines)), (0, 0, 0), -1)
             for i, line in enumerate(lines):
-                cv2.putText(frame, line, (15, 29+23*i), cv2.FONT_HERSHEY_SIMPLEX, .48, (230, 230, 230), 1, cv2.LINE_AA)
-            cv2.rectangle(frame, (0, h-36), (w, h), color, -1)
-            cv2.putText(frame, status, (10, h-12), cv2.FONT_HERSHEY_SIMPLEX, .55, (255,255,255), 1, cv2.LINE_AA)
-            cv2.imshow('DMS - Monitor', frame)
+                cv2.putText(
+                    frame,
+                    line,
+                    (15, 29 + 23 * i),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48,
+                    (230, 230, 230),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+            cv2.rectangle(frame, (0, h - 36), (w, h), color, -1)
+            cv2.putText(
+                frame,
+                status,
+                (10, h - 12),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            cv2.imshow("DMS - Monitor", frame)
+
             key = cv2.waitKey(1) & 0xFF
-            if key == ord('q'):
+            if key == ord("q"):
                 break
-            if key == ord('r'):
+            if key == ord("r"):
                 calibration.reset()
                 distraction = DistractionDetector()
                 classifier = BehaviorClassifier()
                 closed_frames = 0
+                last_sound_state = None
                 last_yolo = (None, 0.0, False, [], False)
     finally:
+        audio_alert.close()
+        logger.close()
         if landmarker is not None:
             landmarker.close()
         cap.release()
         cv2.destroyAllWindows()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     run_driver_monitor()

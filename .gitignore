@@ -19,3 +19,5 @@ dist/
 build/
 *.egg-info/
 *.pt
+logs/
+reports/
