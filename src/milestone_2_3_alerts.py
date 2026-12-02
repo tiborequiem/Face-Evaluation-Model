@@ -1,4 +1,3 @@
-# === START UPDATED SECTION: milestone_2_3_alerts.py (Audio Alert Patterns, Speaker Playback & State Guard) ===
 from collections import deque
 from dataclasses import dataclass
 import queue
@@ -200,4 +199,3 @@ class NonBlockingAudioAlert:
         self._stop_event.set()
         self._queue.put(None)
         self._worker.join(timeout=1.5)
-# === END UPDATED SECTION: milestone_2_3_alerts.py ===

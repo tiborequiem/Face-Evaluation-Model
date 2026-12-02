@@ -1,4 +1,3 @@
-# === START UPDATED SECTION: milestone_2_4_logger.py (CSV Schema, Formatting & Thread-Safe Writer) ===
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -130,4 +129,3 @@ class CsvEventLogger:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
-# === END UPDATED SECTION: milestone_2_4_logger.py ===

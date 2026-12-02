@@ -1,4 +1,3 @@
-# === START UPDATED SECTION: milestone_2_5_dashboard.py (Session Report, Charts & Confusion Matrix) ===
 import argparse
 import json
 from pathlib import Path
@@ -261,4 +260,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-# === END UPDATED SECTION: milestone_2_5_dashboard.py ===
+

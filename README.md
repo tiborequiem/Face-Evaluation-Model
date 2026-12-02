@@ -32,24 +32,23 @@ All 5 foundational milestones have been implemented, tested, and verified with a
 
 ---
 
-## 🔮 Phase 2 Roadmap: Advanced Behaviors, Logging & Analytics
+## ✅ Phase 2: Implemented (Pending Tuning & Hardening)
 
-In accordance with the project specification, Phase 2 expands the system to full multi-behavior classification, event logging, and statistical analytics:
+Phase 2 modules have been added and integrated into `src/driver_monitor.py`:
 
-- [ ] **Milestone 2.1: Phone, Drinking & Eating Perception (YOLOv8)**
-  - Integrate a lightweight YOLO model to detect `cell phone`, `cup`, `bottle`, and `food`.
-  - Spatial proximity heuristics (detecting object interaction near the driver's face/mouth).
-- [ ] **Milestone 2.2: Unified 6-State Behavior Classifier**
-  - Classify driver state into: `Normal`, `Drowsy`, `Distracted`, `Using Phone`, `Eating`, and `Drinking`.
-  - Priority-based conflict arbitration.
-- [ ] **Milestone 2.3: Blink Rate & Audio Alerts**
-  - Rolling blink frequency counter (blinks per minute) for subtle fatigue detection.
-  - Non-blocking audio warning buzzers.
-- [ ] **Milestone 2.4: Structured CSV Event Logging**
-  - Stream detection events to disk using the required schema:
+- [x] **Milestone 2.1: Phone, Drinking & Eating Perception (YOLOv8)** (`src/behavior_classifier.py`)
+  - Uses `ultralytics` (`yolov8n.pt`) to detect `cell phone`, `bottle` / `wine glass` / `cup`, food/utensil classes, and secondary occupants (`Possible Child`).
+  - Uses `build_driver_zone` and bounding-box overlap checks around the driver's face and upper torso.
+- [x] **Milestone 2.2: Unified Behavior Classifier** (`src/behavior_classifier.py`)
+  - Arbitrates across `Calibrating`, `No Driver`, `Drowsy`, `Using Phone`, `Distracted`, `Eating`, `Drinking`, `Possible Child`, and `Normal`.
+- [x] **Milestone 2.3: Blink Rate & Audio Alerts** (`src/milestone_2_3_alerts.py`)
+  - Rolling Blinks Per Minute (`RollingBlinkCounter`) with subtle fatigue detection.
+  - Background threaded speaker alerts (`NonBlockingAudioAlert`) with per-state cooldowns.
+- [x] **Milestone 2.4: Structured CSV Event Logging** (`src/milestone_2_4_logger.py`)
+  - Thread-safe streaming CSV logger (`logs/events_<session_id>.csv`) matching:
     `Session_ID, Timestamp, Behavior, EAR, Head_Pose, Confidence, Alert`
-- [ ] **Milestone 2.5: Statistical Analysis & Visualization Dashboard**
-  - Session reports, behavior frequency distributions, time-based pattern analysis, and confusion matrices.
+- [x] **Milestone 2.5: Statistical Analysis & Visualization Dashboard** (`src/milestone_2_5_dashboard.py`)
+  - Generates `session_report.json`, `session_report.md`, `behavior_distribution.png`, `time_patterns.png`, and optional `confusion_matrix.png`.
 
 ---
 
@@ -74,8 +73,8 @@ In accordance with the project specification, Phase 2 expands the system to full
 
 ## 🖥️ Running the Application
 
-### 1. Integrated Master System (Phase 1 Full Pipeline)
-Runs the unified driver monitor with automatic 5-second calibration, EAR eye-tracking, and 3D head pose distraction alerts:
+### 1. Integrated Master System (Phase 1 + Phase 2 Pipeline)
+Runs the unified driver monitor with automatic 5-second calibration, EAR eye-tracking, 3D head pose distraction alerts, YOLOv8 object detection, audio alerts, and CSV event logging (`logs/events_<session_id>.csv`):
 ```bash
 python src/driver_monitor.py
 # Or directly without activation:
@@ -87,7 +86,13 @@ python src/driver_monitor.py
   * Press **`R`** at any time to recalibrate.
   * Press **`Q`** to exit cleanly.
 
-### 2. Standalone Test Units
+### 2. Session Analysis & Visualization Dashboard
+After recording a session CSV in `logs/`, generate charts (`behavior_distribution.png`, `time_patterns.png`) and reports (`session_report.json`, `session_report.md`):
+```bash
+./.venv/bin/python src/milestone_2_5_dashboard.py --csv logs/events_<session_id>.csv --out reports
+```
+
+### 3. Standalone Test Units
 Each component can also be tested in isolation:
 * **Webcam & FPS Test (Step 1.1):**
   ```bash
