@@ -94,6 +94,8 @@ def _require_completed_session(
 def list_drivers(
     grade: Optional[str] = Query(default=None, min_length=1, max_length=2),
     min_score: Optional[float] = Query(default=None, ge=0.0, le=100.0),
+    min_experience: Optional[int] = Query(default=None, ge=0),
+    min_identity_match: Optional[float] = Query(default=None, ge=0.0, le=100.0),
     search: Optional[str] = Query(default=None, max_length=120),
 ) -> list[DriverDirectoryItem]:
     """Read-only driver hiring directory aggregated strictly from COMPLETED sessions."""
@@ -171,6 +173,8 @@ def list_drivers(
             total_dur = round(sum(float(s["duration_sec"] or 0.0) for s in d_sessions), 1)
             total_ev = sum(int(s["total_events"] or 0) for s in d_sessions)
             id_match_pct = identity["identity_match_pct"]
+            id_mismatches = identity["failed_checks"]
+            top_viol = safety["top_violation"]
             last_completed = max(
                 (s["ended_at"] or s["started_at"] for s in d_sessions), default=None
             )
@@ -181,11 +185,19 @@ def list_drivers(
             total_dur = 0.0
             total_ev = 0
             id_match_pct = None
+            id_mismatches = 0
+            top_viol = None
             last_completed = None
 
         if grade_filter and drv_grade != grade_filter:
             continue
         if min_score is not None and (safety_score is None or safety_score < min_score):
+            continue
+        if min_experience is not None and drv["years_experience"] < min_experience:
+            continue
+        if min_identity_match is not None and (
+            id_match_pct is None or id_match_pct < min_identity_match
+        ):
             continue
 
         directory.append(
@@ -203,6 +215,8 @@ def list_drivers(
                 grade=drv_grade,
                 risk_tier=risk_tier,
                 identity_match_pct=id_match_pct,
+                identity_mismatches=id_mismatches,
+                top_violation=top_viol,
                 last_completed_at=last_completed,
             )
         )
@@ -317,6 +331,8 @@ def get_driver_summary(driver_id: int) -> DriverSummaryResponse:
         grade=overall_safety["grade"] if overall_safety else None,
         risk_tier=overall_safety["risk_tier"] if overall_safety else None,
         identity_match_pct=overall_identity["identity_match_pct"],
+        identity_mismatches=overall_identity["failed_checks"],
+        top_violation=overall_safety["top_violation"] if overall_safety else None,
         last_completed_at=last_completed,
     )
 
@@ -326,12 +342,28 @@ def get_driver_summary(driver_id: int) -> DriverSummaryResponse:
         else []
     )
 
+    check_items = [
+        IdentityCheckResponse(
+            id=r["id"],
+            session_id=r["session_id"],
+            driver_id=r["driver_id"],
+            checked_at=r["checked_at"],
+            check_type=r["check_type"],
+            cosine_similarity=r["cosine_similarity"],
+            threshold=r["threshold"],
+            is_match=bool(r["is_match"]),
+            face_detected=bool(r["face_detected"]),
+        )
+        for r in d_checks
+    ]
+
     return DriverSummaryResponse(
         driver=driver_item,
         score_breakdown=breakdown_items,
         behavior_counts=overall_safety["behavior_counts"] if overall_safety else {},
         identity_summary=IdentitySummaryOut(**overall_identity),
         completed_sessions=session_items,
+        identity_checks=check_items,
     )
 
 
@@ -344,6 +376,7 @@ def get_driver_completed_events(
     driver_id: int,
     session_id: Optional[str] = Query(default=None),
     behavior: Optional[str] = Query(default=None),
+    min_confidence: Optional[float] = Query(default=None, ge=0.0, le=1.0),
     alerts_only: bool = Query(default=False),
     limit: int = Query(default=500, ge=1, le=5000),
     offset: int = Query(default=0, ge=0),
@@ -362,6 +395,9 @@ def get_driver_completed_events(
         if behavior is not None:
             conditions.append("e.behavior = ?")
             params.append(behavior)
+        if min_confidence is not None and min_confidence > 0.0:
+            conditions.append("COALESCE(e.confidence, 0.0) >= ?")
+            params.append(min_confidence)
         if alerts_only:
             conditions.append("e.alert = 1")
 

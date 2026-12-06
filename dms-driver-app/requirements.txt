@@ -1,0 +1,7 @@
+PySide6>=6.7.0
+opencv-python-headless>=4.8.0
+mediapipe>=0.10.0
+numpy>=1.24.0
+httpx>=0.27.0
+# Optional for YOLO phone/eating/drinking object detection:
+# ultralytics>=8.0.0

@@ -258,6 +258,8 @@ class DriverDirectoryItem(BaseModel):
     grade: Optional[str] = None
     risk_tier: Optional[str] = None
     identity_match_pct: Optional[float] = None
+    identity_mismatches: int = 0
+    top_violation: Optional[str] = None
     last_completed_at: Optional[str] = None
 
 
@@ -284,6 +286,7 @@ class DriverSummaryResponse(BaseModel):
     behavior_counts: dict[str, int]
     identity_summary: IdentitySummaryOut
     completed_sessions: list[SessionSummaryOut]
+    identity_checks: list[IdentityCheckResponse] = []
 
 
 class TelemetryEventOut(BaseModel):
