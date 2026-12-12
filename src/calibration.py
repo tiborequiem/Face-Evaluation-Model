@@ -53,16 +53,37 @@ class StartupCalibration:
 
 class DistractionDetector:
     def __init__(self):
-        self.since = None
+        self.reset()
 
-    def update(self, now, relative_angles):
+    def reset(self):
+        self.since = None
+        self.last_direction = None
+        self.extreme_turn = False
+
+    def update(self, now, relative_angles, person_detected: bool = False):
         if relative_angles is None:
-            self.since = None
+            if person_detected:
+                # Driver torso is still in the seat while face landmarks dropped (e.g. 60-90 deg turn)
+                if self.since is None:
+                    self.since = now
+                self.extreme_turn = True
+                return (now - self.since) >= DISTRACTION_SECONDS
+            self.reset()
             return False
+
+        self.extreme_turn = False
         pitch, yaw, _ = relative_angles
         if abs(yaw) <= YAW_THRESHOLD and abs(pitch) <= PITCH_THRESHOLD:
-            self.since = None
+            self.reset()
             return False
+
+        if abs(yaw) > YAW_THRESHOLD and abs(pitch) > PITCH_THRESHOLD:
+            self.last_direction = "SIDE & DOWN/UP"
+        elif abs(yaw) > YAW_THRESHOLD:
+            self.last_direction = "HEAD TURNED"
+        else:
+            self.last_direction = "HEAD UP/DOWN"
+
         if self.since is None:
             self.since = now
-        return now - self.since >= DISTRACTION_SECONDS
+        return (now - self.since) >= DISTRACTION_SECONDS

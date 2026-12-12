@@ -28,12 +28,12 @@ class RollingBlinkCounter:
     def __init__(
         self,
         ear_threshold: float = 0.21,
-        min_blink_sec: float = 0.05,
+        min_blink_sec: float = 0.08,
         max_blink_sec: float = 0.45,
         window_sec: float = 60.0,
-        low_bpm_threshold: float = 5.0,
-        high_bpm_threshold: float = 30.0,
-        min_samples_for_fatigue: float = 30.0,
+        low_bpm_threshold: Optional[float] = None,
+        high_bpm_threshold: float = 32.0,
+        min_samples_for_fatigue: float = 60.0,
     ) -> None:
         self.ear_threshold = ear_threshold
         self.min_blink_sec = min_blink_sec
@@ -67,7 +67,10 @@ class RollingBlinkCounter:
 
         self._prune_old_blinks(now)
 
-        if ear is not None:
+        if ear is None:
+            self._eye_closed = False
+            self._close_start_time = None
+        else:
             if ear < self.ear_threshold and not self._eye_closed:
                 self._eye_closed = True
                 self._close_start_time = now
@@ -87,9 +90,11 @@ class RollingBlinkCounter:
         bpm = (count / elapsed_window) * 60.0
 
         elapsed_total = now - self._session_start
+        low_triggered = self.low_bpm_threshold is not None and bpm < self.low_bpm_threshold
+        high_triggered = bpm > self.high_bpm_threshold
         subtle_fatigue = (
             elapsed_total >= self.min_samples_for_fatigue
-            and (bpm < self.low_bpm_threshold or bpm > self.high_bpm_threshold)
+            and (low_triggered or high_triggered)
         )
 
         return BlinkStats(

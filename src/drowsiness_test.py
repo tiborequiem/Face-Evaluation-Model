@@ -1,11 +1,12 @@
 import math
 import time
+from pathlib import Path
 import cv2
 import mediapipe as mp
 from mediapipe.tasks.python import vision
 from mediapipe.tasks.python.vision import FaceLandmarksConnections
 
-MODEL_PATH = "models/face_landmarker.task"
+MODEL_PATH = str(Path(__file__).resolve().parents[1] / "models" / "face_landmarker.task")
 
 # 6 landmarks per eye for EAR calculation
 # Format: [P1_corner, P2_top1, P3_top2, P4_corner, P5_bot2, P6_bot1]
