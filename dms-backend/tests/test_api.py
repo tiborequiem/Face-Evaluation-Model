@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import math
 from pathlib import Path
 import random
+import sqlite3
 import sys
 
 from fastapi.testclient import TestClient
@@ -532,3 +534,306 @@ def test_seeder_idempotency_and_privacy(tmp_path: Path, monkeypatch: pytest.Monk
             ).status_code
             == 404
         )
+
+
+# ---------------------------------------------------------------------------
+# Employee-Employer Relations, Fleet Scoping & Profile Photo Tests
+# ---------------------------------------------------------------------------
+
+TINY_PNG_BYTES = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+    b"\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+def test_employer_relations_signup_scoping_and_fleet_actions(client: TestClient) -> None:
+    emb1 = _make_unit_vector(21)
+    emb2 = _make_unit_vector(22)
+    emb3 = _make_unit_vector(23)
+
+    emp1 = client.post(
+        "/api/auth/employer/signup",
+        json={
+            "email": "one@fleetone.io",
+            "password": "Password123!",
+            "full_name": "Org One",
+            "company_name": "FleetOne",
+        },
+    ).json()
+    emp2 = client.post(
+        "/api/auth/employer/signup",
+        json={
+            "email": "two@fleettwo.io",
+            "password": "Password123!",
+            "full_name": "Org Two",
+            "company_name": "FleetTwo",
+        },
+    ).json()
+
+    employers_list = client.get("/api/auth/employers").json()
+    assert len(employers_list) == 2
+    assert {e["company_name"] for e in employers_list} == {"FleetOne", "FleetTwo"}
+
+    # Signup drv1 with FleetOne, drv2 with FleetTwo, drv3 in Open Pool
+    drv1 = client.post(
+        "/api/auth/driver/signup",
+        json={
+            "email": "d1@example.com",
+            "password": "Password123!",
+            "full_name": "Driver One",
+            "employer_id": emp1["id"],
+            "face_embedding": emb1,
+        },
+    ).json()
+    drv2 = client.post(
+        "/api/auth/driver/signup",
+        json={
+            "email": "d2@example.com",
+            "password": "Password123!",
+            "full_name": "Driver Two",
+            "employer_id": emp2["id"],
+            "face_embedding": emb2,
+        },
+    ).json()
+    drv3 = client.post(
+        "/api/auth/driver/signup",
+        json={
+            "email": "d3@example.com",
+            "password": "Password123!",
+            "full_name": "Driver Open",
+            "face_embedding": emb3,
+        },
+    ).json()
+
+    assert drv1["employer_id"] == emp1["id"]
+    assert drv1["employer_name"] == "FleetOne"
+    assert drv2["employer_id"] == emp2["id"]
+    assert drv3["employer_id"] is None
+
+    # Fleet scoping for FleetOne
+    h1 = {"X-User-Id": str(emp1["id"])}
+    h2 = {"X-User-Id": str(emp2["id"])}
+
+    my_and_open_1 = client.get("/api/employer/drivers?scope=my_and_open", headers=h1).json()
+    assert {d["driver_id"] for d in my_and_open_1} == {drv1["id"], drv3["id"]}
+
+    my_fleet_1 = client.get("/api/employer/drivers?scope=my_fleet", headers=h1).json()
+    assert {d["driver_id"] for d in my_fleet_1} == {drv1["id"]}
+
+    open_pool = client.get("/api/employer/drivers?scope=open_pool", headers=h1).json()
+    assert {d["driver_id"] for d in open_pool} == {drv3["id"]}
+
+    all_net = client.get("/api/employer/drivers?scope=all", headers=h1).json()
+    assert {d["driver_id"] for d in all_net} == {drv1["id"], drv2["id"], drv3["id"]}
+
+    my_fleet_2 = client.get("/api/employer/drivers?scope=my_fleet", headers=h2).json()
+    assert {d["driver_id"] for d in my_fleet_2} == {drv2["id"]}
+
+    # Driver joins a second employer and switches primary
+    joined = client.post(
+        f"/api/auth/driver/{drv1['id']}/employers",
+        json={"employer_id": emp2["id"], "make_primary": True},
+    )
+    assert joined.status_code == 200
+    assert joined.json()["employer_id"] == emp2["id"]
+    assert len(joined.json()["employers"]) == 2
+    assert {d["driver_id"] for d in client.get("/api/employer/drivers?scope=my_fleet", headers=h2).json()} == {
+        drv1["id"],
+        drv2["id"],
+    }
+
+    # Driver leaves FleetTwo -> primary reverts to FleetOne
+    left = client.delete(f"/api/auth/driver/{drv1['id']}/employers/{emp2['id']}")
+    assert left.status_code == 200
+    assert left.json()["employer_id"] == emp1["id"]
+    assert len(left.json()["employers"]) == 1
+
+    # Employer claims & releases Open Pool driver
+    claimed = client.post(f"/api/employer/drivers/{drv3['id']}/claim", headers=h2)
+    assert claimed.status_code == 200
+    assert {d["driver_id"] for d in client.get("/api/employer/drivers?scope=my_fleet", headers=h2).json()} == {
+        drv2["id"],
+        drv3["id"],
+    }
+
+    released = client.delete(f"/api/employer/drivers/{drv3['id']}/claim", headers=h2)
+    assert released.status_code == 200
+    assert {d["driver_id"] for d in client.get("/api/employer/drivers?scope=open_pool", headers=h2).json()} == {
+        drv3["id"]
+    }
+
+
+def test_driver_profile_photo_upload_validation_and_serving(client: TestClient) -> None:
+    emb = _make_unit_vector(88)
+    valid_b64 = base64.b64encode(TINY_PNG_BYTES).decode("ascii")
+
+    # Non-image payload rejected
+    bad_img = client.post(
+        "/api/auth/driver/signup",
+        json={
+            "email": "badimg@example.com",
+            "password": "Password123!",
+            "full_name": "Bad Img",
+            "face_embedding": emb,
+            "profile_image": "data:image/jpeg;base64," + base64.b64encode(b"not-an-image").decode("ascii"),
+        },
+    )
+    assert bad_img.status_code == 422
+
+    # Valid PNG accepted & normalized
+    ok_resp = client.post(
+        "/api/auth/driver/signup",
+        json={
+            "email": "photo@example.com",
+            "password": "Password123!",
+            "full_name": "Photo Driver",
+            "face_embedding": emb,
+            "profile_image": valid_b64,
+        },
+    )
+    assert ok_resp.status_code == 201
+    drv = ok_resp.json()
+    assert drv["has_profile_image"] is True
+    assert drv["profile_image"].startswith("data:image/png;base64,")
+
+    photo_resp = client.get(f"/api/auth/users/{drv['id']}/photo")
+    assert photo_resp.status_code == 200
+    assert photo_resp.headers["content-type"] == "image/png"
+    assert photo_resp.content == TINY_PNG_BYTES
+
+    emp_photo = client.get(f"/api/employer/drivers/{drv['id']}/photo")
+    assert emp_photo.status_code == 200
+    assert emp_photo.content == TINY_PNG_BYTES
+
+    # Profile update route
+    upd = client.put(
+        f"/api/auth/driver/{drv['id']}/profile",
+        json={"full_name": "Photo Driver Updated", "years_experience": 11},
+    )
+    assert upd.status_code == 200
+    assert upd.json()["full_name"] == "Photo Driver Updated"
+    assert upd.json()["years_experience"] == 11
+
+
+def test_legacy_schema_migration_preserves_existing_users(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('driver', 'employer')),
+            full_name TEXT NOT NULL,
+            company_name TEXT,
+            license_number TEXT,
+            years_experience INTEGER NOT NULL DEFAULT 0,
+            face_embedding TEXT,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO users (email, password_hash, role, full_name, created_at)
+        VALUES ('legacy@example.com', 'scrypt$00$00', 'driver', 'Legacy Driver', '2026-01-01T00:00:00.000+00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    init_db(db_file)
+    with get_connection(db_file) as migrated:
+        cols = {r["name"] for r in migrated.execute("PRAGMA table_info(users)").fetchall()}
+        assert "employer_id" in cols
+        assert "profile_image" in cols
+        row = migrated.execute("SELECT * FROM users WHERE email = 'legacy@example.com'").fetchone()
+        assert row is not None
+        assert row["full_name"] == "Legacy Driver"
+        assert row["employer_id"] is None
+        assert row["profile_image"] is None
+
+        sess_cols = {r["name"] for r in migrated.execute("PRAGMA table_info(sessions)").fetchall()}
+        assert {"distance_km", "avg_speed_kmh", "max_speed_kmh"}.issubset(sess_cols)
+        ev_cols = {r["name"] for r in migrated.execute("PRAGMA table_info(telemetry_events)").fetchall()}
+        assert {"latitude", "longitude", "speed_kmh"}.issubset(ev_cols)
+
+
+def test_gps_telemetry_distance_speed_and_privacy_boundary(client: TestClient) -> None:
+    emb = _make_unit_vector(63)
+    drv = client.post(
+        "/api/auth/driver/signup",
+        json={
+            "email": "gps.driver@example.com",
+            "password": "Password123!",
+            "full_name": "GPS Driver",
+            "face_embedding": emb,
+        },
+    ).json()
+
+    s_resp = client.post(
+        "/api/sessions/start",
+        json={"driver_id": drv["id"], "face_embedding": emb},
+    )
+    assert s_resp.status_code == 201
+    sid = s_resp.json()["session_id"]
+
+    # Post 3 points moving ~1.11 km north each step (~0.01 deg lat)
+    batch = client.post(
+        f"/api/sessions/{sid}/events",
+        json={
+            "events": [
+                {
+                    "timestamp": "2026-12-06T10:00:00.000+00:00",
+                    "behavior": "Normal",
+                    "ear": 0.30,
+                    "head_pose": "Forward",
+                    "confidence": 0.95,
+                    "alert": False,
+                    "duration_sec": 60.0,
+                    "latitude": 31.2000,
+                    "longitude": 29.9187,
+                    "speed_kmh": 60.0,
+                },
+                {
+                    "timestamp": "2026-12-06T10:01:00.000+00:00",
+                    "behavior": "Using Phone",
+                    "ear": 0.28,
+                    "head_pose": "Down",
+                    "confidence": 0.91,
+                    "alert": True,
+                    "duration_sec": 60.0,
+                    "latitude": 31.2100,
+                    "longitude": 29.9187,
+                    "speed_kmh": 72.0,
+                },
+                {
+                    "timestamp": "2026-12-06T10:02:00.000+00:00",
+                    "behavior": "Normal",
+                    "ear": 0.31,
+                    "head_pose": "Forward",
+                    "confidence": 0.97,
+                    "alert": False,
+                    "duration_sec": 60.0,
+                    "latitude": 31.2200,
+                    "longitude": 29.9187,
+                    "speed_kmh": 66.0,
+                },
+            ]
+        },
+    )
+    assert batch.status_code == 201
+
+    # ACTIVE session GPS events must not leak to employer endpoints
+    assert client.get(f"/api/employer/sessions/{sid}/events").status_code == 404
+
+    ended = client.post(f"/api/sessions/{sid}/end", json={}).json()
+    assert ended["distance_km"] == pytest.approx(2.224, abs=0.05)
+    assert ended["avg_speed_kmh"] == pytest.approx(66.0, abs=0.1)
+    assert ended["max_speed_kmh"] == pytest.approx(72.0, abs=0.1)
+
+    emp_events = client.get(f"/api/employer/drivers/{drv['id']}/events").json()
+    assert emp_events["total"] == 3
+    assert emp_events["items"][1]["latitude"] == pytest.approx(31.2100, abs=1e-5)
+    assert emp_events["items"][1]["speed_kmh"] == pytest.approx(72.0, abs=0.1)
+
+    emp_summary = client.get(f"/api/employer/drivers/{drv['id']}/summary").json()
+    assert emp_summary["driver"]["total_distance_km"] == pytest.approx(2.224, abs=0.05)

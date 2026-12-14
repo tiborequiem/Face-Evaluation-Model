@@ -28,7 +28,8 @@ mod_analytics_ui <- function(id) {
                   "Duration Histogram" = "histogram"
                 ),
                 selected = "count",
-                width = "180px"
+                width = "180px",
+                selectize = FALSE
               )
             )
           ),
@@ -152,6 +153,45 @@ mod_analytics_ui <- function(id) {
             )
           ),
           DT::DTOutput(ns("error_table"))
+        )
+      )
+    ),
+
+    # --- SUB-TAB 4: Fatigue Modeling & What-If Simulator ---
+    bslib::nav_panel(
+      "Fatigue Modeling & Policy Simulator",
+      value = "modeling",
+      bslib::layout_columns(
+        col_widths = c(6, 6),
+        bslib::card(
+          full_screen = TRUE,
+          bslib::card_header(
+            shiny::div(
+              class = "d-flex align-items-center justify-content-between flex-wrap gap-2",
+              shiny::span("R LOESS Fatigue Drift Model (EAR vs. Drive Time)"),
+              shiny::div(class = "small dms-mono text-muted", shiny::textOutput(ns("fatigue_slope_txt"), inline = TRUE))
+            )
+          ),
+          plotly::plotlyOutput(ns("fatigue_loess"), height = "340px")
+        ),
+        bslib::card(
+          full_screen = TRUE,
+          bslib::card_header(
+            shiny::div(
+              class = "d-flex align-items-center justify-content-between flex-wrap gap-2",
+              shiny::span("Interactive Scoring Policy (What-If) Simulator"),
+              shiny::div(class = "small dms-mono fw-semibold", shiny::textOutput(ns("sim_score_txt"), inline = TRUE))
+            )
+          ),
+          bslib::card_body(
+            bslib::layout_columns(
+              col_widths = c(4, 4, 4),
+              shiny::sliderInput(ns("w_drowsy"), "Drowsy Penalty", min = 0.5, max = 6.0, value = 2.5, step = 0.5),
+              shiny::sliderInput(ns("w_phone"), "Phone Penalty", min = 0.5, max = 6.0, value = 2.0, step = 0.5),
+              shiny::sliderInput(ns("w_distracted"), "Distracted Penalty", min = 0.5, max = 6.0, value = 1.4, step = 0.2)
+            ),
+            plotly::plotlyOutput(ns("sim_deduction_bar"), height = "250px")
+          )
         )
       )
     )
@@ -330,7 +370,7 @@ mod_analytics_server <- function(id, filtered_data, confidence_threshold = NULL)
       dms_datatable(stats_df, page_length = 6) |>
         DT::formatStyle(
           "Below Threshold (%)",
-          color = DT::styleInterval(20, c("#15803D", "#DC2626")),
+          color = DT::styleInterval(20, c("#15803D", "#B91C1C")),
           fontWeight = "bold"
         )
     })
@@ -518,9 +558,114 @@ mod_analytics_server <- function(id, filtered_data, confidence_threshold = NULL)
       dms_datatable(errors, page_length = 8) |>
         DT::formatStyle(
           "Confidence",
-          color = DT::styleInterval(0.85, c("#52524E", "#DC2626")),
+          color = DT::styleInterval(0.85, c("#52524E", "#B91C1C")),
           fontWeight = "bold"
         )
+    })
+
+    # ============================================================
+    # SUB-TAB: Fatigue Modeling & What-If Simulator
+    # ============================================================
+
+    fatigue_fit <- shiny::reactive({
+      df <- filtered_data()
+      sub <- df |>
+        dplyr::filter(!is.na(.data$EAR), !is.na(.data$Elapsed_Sec)) |>
+        dplyr::mutate(Elapsed_Min = .data$Elapsed_Sec / 60.0)
+      if (nrow(sub) < 4 || length(unique(sub$Elapsed_Min)) < 3) return(NULL)
+      fit <- stats::lm(EAR ~ Elapsed_Min, data = sub)
+      coefs <- summary(fit)$coefficients
+      if (!("Elapsed_Min" %in% rownames(coefs))) return(NULL)
+      slope_10m <- unname(stats::coef(fit)[["Elapsed_Min"]]) * 10.0
+      p_val <- coefs["Elapsed_Min", "Pr(>|t|)"]
+      list(data = sub, slope_10m = slope_10m, p_val = p_val, r2 = summary(fit)$r.squared)
+    })
+
+    output$fatigue_slope_txt <- shiny::renderText({
+      f <- fatigue_fit()
+      if (is.null(f)) return("Need >= 4 EAR samples")
+      sprintf("10-min Drift: %+.4f EAR | R2: %.3f | p = %.3g", f$slope_10m, f$r2, f$p_val)
+    })
+
+    output$fatigue_loess <- plotly::renderPlotly({
+      f <- fatigue_fit()
+      shiny::validate(shiny::need(!is.null(f), "Insufficient EAR data to fit fatigue trend."))
+      sub <- f$data
+      method_use <- if (length(unique(sub$Elapsed_Min)) >= 8) "loess" else "lm"
+
+      p <- ggplot2::ggplot(sub, ggplot2::aes(x = .data$Elapsed_Min, y = .data$EAR)) +
+        ggplot2::geom_point(ggplot2::aes(color = .data$Behavior), alpha = 0.55, size = 1.6) +
+        ggplot2::geom_smooth(method = method_use, se = TRUE, color = "#111111", fill = "#D4D4CE", linewidth = 0.9) +
+        ggplot2::geom_hline(yintercept = DEFAULT_EAR_THRESHOLD, linetype = "dashed", color = "#DC2626", linewidth = 0.7) +
+        ggplot2::scale_color_manual(values = BEHAVIOR_COLORS, drop = FALSE) +
+        ggplot2::labs(x = "Elapsed Drive Time (min)", y = "Eye Aspect Ratio (EAR)", color = "Behavior") +
+        theme_dms()
+
+      dms_ggplotly(p) |>
+        plotly::config(displayModeBar = "hover", displaylogo = FALSE)
+    })
+
+    sim_results <- shiny::reactive({
+      df <- filtered_data()
+      shiny::req(nrow(df) > 0)
+      base_ds <- compute_driver_score(df)
+      bd <- base_ds$breakdown
+      if (nrow(bd) == 0) {
+        return(list(base = base_ds$score, sim = base_ds$score, grade = base_ds$grade, df = tibble::tibble()))
+      }
+
+      blocks_10m <- max(sum(df$Duration_Sec, na.rm = TRUE) / 600, 0.5)
+      mults <- c(
+        "Drowsy" = (input$w_drowsy %||% 2.5) / 2.5,
+        "Using Phone" = (input$w_phone %||% 2.0) / 2.0,
+        "Distracted" = (input$w_distracted %||% 1.4) / 1.4
+      )
+
+      sim_bd <- bd |>
+        dplyr::rowwise() |>
+        dplyr::mutate(
+          mult = if (.data$Behavior %in% names(mults)) mults[[.data$Behavior]] else 1.0,
+          Sim_Deduction = round(.data$Score_Deduction * .data$mult, 1)
+        ) |>
+        dplyr::ungroup()
+
+      sim_score <- round(max(0, min(100, 100 - sum(sim_bd$Sim_Deduction, na.rm = TRUE))), 1)
+      list(
+        base = base_ds$score,
+        sim = sim_score,
+        grade = score_to_grade(sim_score),
+        df = sim_bd
+      )
+    })
+
+    output$sim_score_txt <- shiny::renderText({
+      df <- filtered_data()
+      if (nrow(df) == 0) return("--")
+      sr <- sim_results()
+      sprintf("Baseline: %.1f -> Simulated: %.1f (Grade %s | %+.1f pts)",
+              sr$base, sr$sim, sr$grade, sr$sim - sr$base)
+    })
+
+    output$sim_deduction_bar <- plotly::renderPlotly({
+      df <- filtered_data()
+      shiny::validate(shiny::need(nrow(df) > 0, "No completed telemetry available."))
+      sr <- sim_results()
+      shiny::validate(shiny::need(nrow(sr$df) > 0, "Zero violations — simulated score remains 100.0."))
+
+      long_df <- sr$df |>
+        dplyr::select("Behavior", Baseline = "Score_Deduction", Simulated = "Sim_Deduction") |>
+        tidyr::pivot_longer(cols = c("Baseline", "Simulated"), names_to = "Policy", values_to = "Points") |>
+        dplyr::mutate(Tip = sprintf("<b>%s</b> (%s)<br>Deduction: %.1f pts", .data$Behavior, .data$Policy, .data$Points))
+
+      p <- ggplot2::ggplot(long_df, ggplot2::aes(x = .data$Behavior, y = .data$Points, fill = .data$Policy, text = .data$Tip)) +
+        ggplot2::geom_col(position = ggplot2::position_dodge(width = 0.72), width = 0.62) +
+        ggplot2::scale_fill_manual(values = c("Baseline" = "#82827C", "Simulated" = "#DC2626")) +
+        ggplot2::labs(x = NULL, y = "Score Deduction (pts)", fill = NULL) +
+        theme_dms() +
+        ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 15, hjust = 1))
+
+      dms_ggplotly(p, tooltip = "text") |>
+        plotly::config(displayModeBar = "hover", displaylogo = FALSE)
     })
   })
 }

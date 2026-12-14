@@ -107,9 +107,13 @@ api_get_drivers <- function(
     min_score = NULL,
     min_experience = NULL,
     min_identity_match = NULL,
+    scope = "my_and_open",
     user_id = NULL
 ) {
   query_params <- list()
+  if (!is.null(scope) && nzchar(trimws(as.character(scope)))) {
+    query_params$scope <- trimws(as.character(scope))
+  }
   if (!is.null(search) && nzchar(trimws(as.character(search)))) {
     query_params$search <- trimws(as.character(search))
   }
@@ -133,6 +137,28 @@ api_get_drivers <- function(
     return(list(ok = FALSE, data = empty_drivers_tibble(), message = res$message))
   }
   list(ok = TRUE, data = parse_drivers_json(res$data), message = NULL)
+}
+
+api_claim_driver <- function(driver_id, user_id = NULL) {
+  path <- sprintf("/api/employer/drivers/%d/claim", as.integer(driver_id))
+  req <- dms_base_request(path, user_id = user_id) |>
+    httr2::req_method("POST")
+  res <- perform_api_request(req)
+  if (!isTRUE(res$ok)) {
+    return(list(ok = FALSE, message = res$message))
+  }
+  list(ok = TRUE, data = res$data, message = NULL)
+}
+
+api_release_driver <- function(driver_id, user_id = NULL) {
+  path <- sprintf("/api/employer/drivers/%d/claim", as.integer(driver_id))
+  req <- dms_base_request(path, user_id = user_id) |>
+    httr2::req_method("DELETE")
+  res <- perform_api_request(req)
+  if (!isTRUE(res$ok)) {
+    return(list(ok = FALSE, message = res$message))
+  }
+  list(ok = TRUE, data = res$data, message = NULL)
 }
 
 api_get_driver_summary <- function(driver_id, user_id = NULL) {

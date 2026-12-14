@@ -141,22 +141,36 @@ def _synthesize_pattern_wav(
 
 
 class NonBlockingAudioAlert:
-    """Plays non-blocking speaker sounds on Linux & Windows with per-state cooldowns."""
+    """Plays non-blocking catered voice & tone alerts on Linux & Windows with per-state cooldowns."""
+
+    VOICE_MAP = {
+        "No Driver": ("no_driver.wav", "Driver not detected. Please return to the seat."),
+        "Drowsy": ("drowsy.wav", "Wake up! Drowsiness detected. Please pull over and rest."),
+        "Using Phone": ("using_phone.wav", "Stop using the phone, please."),
+        "Distracted": ("distracted.wav", "Eyes on the road, please. Stay focused ahead."),
+        "Drinking": ("drinking.wav", "Stop drinking, please. Keep your eyes on the road."),
+        "Eating": ("eating.wav", "Stop eating, please."),
+        "SubtleFatigue": ("subtle_fatigue.wav", "Fatigue detected. Stay alert and consider resting."),
+        "Possible Child": ("possible_child.wav", "Caution. Secondary passenger detected in cabin."),
+    }
 
     def __init__(
         self,
         cooldowns: Optional[dict[str, float]] = None,
         patterns: Optional[dict[str, list[tuple[int, int]]]] = None,
         gap_ms: int = 70,
+        voices_dir: Optional[Path] = None,
+        use_voice: bool = True,
     ) -> None:
         self.cooldowns = cooldowns or {
-            "No Driver": 1.8,
-            "Drowsy": 2.0,
-            "Using Phone": 3.0,
-            "Distracted": 3.0,
-            "Drinking": 4.5,
-            "Eating": 4.5,
+            "No Driver": 4.0,
+            "Drowsy": 4.5,
+            "Using Phone": 4.0,
+            "Distracted": 4.0,
+            "Drinking": 5.0,
+            "Eating": 5.0,
             "SubtleFatigue": 10.0,
+            "Possible Child": 10.0,
         }
         self.patterns = patterns or {
             "No Driver": [(1800, 180), (1350, 180), (1800, 180), (1350, 180)],
@@ -166,10 +180,17 @@ class NonBlockingAudioAlert:
             "Drinking": [(800, 140)],
             "Eating": [(720, 140)],
             "SubtleFatigue": [(650, 250)],
+            "Possible Child": [(760, 140)],
         }
         self.gap_ms = gap_ms
+        self.use_voice = use_voice
+        project_root = Path(__file__).resolve().parents[1]
+        self.voices_dir = Path(voices_dir) if voices_dir is not None else (
+            project_root / "dms-driver-app" / "assets" / "voices"
+        )
 
         self._last_played: dict[str, float] = {}
+        self._last_global_played = -1e9
         self._queue: queue.Queue[Optional[tuple[str, list[tuple[int, int]]]]] = queue.Queue()
         self._stop_event = threading.Event()
         self._tmp_dir = tempfile.TemporaryDirectory(prefix="dms_audio_")
@@ -178,6 +199,15 @@ class NonBlockingAudioAlert:
 
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
+
+    def _voice_wav_for(self, state: str) -> Optional[Path]:
+        if not self.use_voice:
+            return None
+        entry = self.VOICE_MAP.get(state)
+        if not entry:
+            return None
+        candidate = self.voices_dir / entry[0]
+        return candidate if candidate.exists() else None
 
     @staticmethod
     def _detect_linux_player() -> Optional[str]:
@@ -229,7 +259,7 @@ class NonBlockingAudioAlert:
                 )
 
     def _play_linux_pattern(self, state: str, notes: list[tuple[int, int]]) -> bool:
-        wav_path = self._get_wav_path(state, notes)
+        wav_path = self._voice_wav_for(state) or self._get_wav_path(state, notes)
 
         if self._linux_player is not None:
             try:
@@ -237,7 +267,7 @@ class NonBlockingAudioAlert:
                     [self._linux_player, str(wav_path)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=4,
+                    timeout=8,
                 )
                 if res.returncode == 0:
                     return True
@@ -259,6 +289,15 @@ class NonBlockingAudioAlert:
 
     def _emit_sound(self, state: str, notes: list[tuple[int, int]]) -> None:
         if sys.platform.startswith("win"):
+            voice_wav = self._voice_wav_for(state)
+            if voice_wav is not None:
+                try:
+                    import winsound
+
+                    winsound.PlaySound(str(voice_wav), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+                    return
+                except Exception:
+                    pass
             try:
                 self._play_windows_pattern(state, notes)
                 return

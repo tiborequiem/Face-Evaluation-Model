@@ -11,6 +11,7 @@ import mediapipe as mp
 import numpy as np
 
 from app.config import REPO_ROOT, SRC_DIR
+from app.liveness import StillnessDetector
 
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
@@ -77,6 +78,7 @@ class ExistingDMSEvaluator:
         self.ear_call_detector = EarCallDetector()
         self.obj_smoother = ObjectPersistence(confirm_cycles=2, hold_seconds=0.45)
         self.blink_counter = RollingBlinkCounter(ear_threshold=0.21)
+        self.stillness = StillnessDetector()
 
         self.perception = None
         if enable_yolo and CabinPerception is not None:
@@ -109,6 +111,7 @@ class ExistingDMSEvaluator:
         self.ear_call_detector.reset()
         self.obj_smoother.reset()
         self.blink_counter.reset(ts)
+        self.stillness.reset()
         self.closed_frames = 0
         self.was_calibrated = False
         self.last_yolo = (None, 0.0, False, [], False)
@@ -229,6 +232,17 @@ class ExistingDMSEvaluator:
                 relative = self.calibration.relative_angles(angles)
             distracted = self.distraction.update(now, relative, person_detected=person_present)
 
+        # Deterministic simulation overrides for testing alerts & telemetry
+        sim_active = simulated_behavior in ("Using Phone", "Eating", "Drinking", "Drowsy", "Distracted")
+        if simulated_behavior == "Drowsy":
+            drowsy = True
+        elif simulated_behavior == "Distracted":
+            distracted = True
+        elif simulated_behavior in ("Using Phone", "Eating", "Drinking"):
+            # Ensure clicking the demo button doesn't mask the simulated action with Distracted/Drowsy
+            drowsy = False
+            distracted = False
+
         if show_landmarks:
             for (x1, y1, x2, y2), label, bgr in obj_boxes:
                 cv2.rectangle(annotated, (x1, y1), (x2, y2), bgr, 2)
@@ -244,15 +258,15 @@ class ExistingDMSEvaluator:
 
         raw_state, conf, alert_on = self.classifier.classify(
             now=now,
-            calibrated=self.calibration.ready,
-            face_detected=landmarks is not None,
-            person_detected=person_present,
+            calibrated=True if sim_active else self.calibration.ready,
+            face_detected=True if sim_active else (landmarks is not None),
+            person_detected=True if sim_active else person_present,
             drowsy=drowsy,
             distracted=distracted,
             obj_behavior=obj_behavior,
             obj_conf=obj_conf,
             child_detected=child_detected,
-            subtle_fatigue=blink_stats.subtle_fatigue,
+            subtle_fatigue=False if sim_active else blink_stats.subtle_fatigue,
         )
         state = normalize_behavior_state(raw_state)
 
@@ -272,19 +286,33 @@ class ExistingDMSEvaluator:
         calibration_pct = round(
             min(100.0, (self.calibration.elapsed / CALIBRATION_SECONDS) * 100.0), 1
         )
+        liveness_info = (
+            self.stillness.update(now, ear, shown_pose)
+            if self.calibration.ready and landmarks is not None
+            else {"status": "WARMING", "is_still": False, "span_sec": 0.0}
+        )
 
         telemetry = {
             "Behavior": state,
             "EAR": None if ear is None else round(float(ear), 4),
             "Head_Pose": head_pose_label,
+            "head_pose_angles": None if shown_pose is None else tuple(round(float(v), 1) for v in shown_pose),
             "Confidence": round(float(conf), 3),
             "Alert": "ON" if alert_on else "OFF",
             "alert_bool": bool(alert_on),
             "violation_title": viol_title,
             "violation_subtitle": viol_subtitle,
-            "calibrating": not self.calibration.ready,
+            "calibrating": (not sim_active) and (not self.calibration.ready),
             "calibration_pct": calibration_pct,
             "ear_threshold": round(float(effective_ear_thresh), 3),
+            "ear_calibrated": bool(self.calibration.ready),
+            "face_detected": landmarks is not None,
+            "closed_frames": int(self.closed_frames),
+            "subtle_fatigue": bool(blink_stats.subtle_fatigue and not drowsy and not sim_active),
+            "phone_at_ear": bool(ear_call_active),
+            "liveness_status": liveness_info["status"],
+            "stillness_alert": bool(liveness_info["is_still"]),
+            "liveness_span_sec": liveness_info["span_sec"],
         }
         return annotated, telemetry
 

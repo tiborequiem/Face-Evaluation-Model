@@ -20,7 +20,20 @@ CREATE TABLE IF NOT EXISTS users (
     license_number TEXT,
     years_experience INTEGER NOT NULL DEFAULT 0,
     face_embedding TEXT,
+    employer_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    profile_image TEXT,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS driver_employers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    driver_id INTEGER NOT NULL,
+    employer_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'PENDING')),
+    created_at TEXT NOT NULL,
+    UNIQUE(driver_id, employer_id),
+    FOREIGN KEY (driver_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (employer_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -33,6 +46,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     initial_cosine_score REAL,
     total_events INTEGER NOT NULL DEFAULT 0,
     duration_sec REAL NOT NULL DEFAULT 0.0,
+    distance_km REAL NOT NULL DEFAULT 0.0,
+    avg_speed_kmh REAL,
+    max_speed_kmh REAL,
     safety_score REAL,
     grade TEXT,
     risk_tier TEXT,
@@ -52,6 +68,9 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
     confidence REAL,
     alert INTEGER NOT NULL DEFAULT 0,
     duration_sec REAL NOT NULL DEFAULT 1.0,
+    latitude REAL,
+    longitude REAL,
+    speed_kmh REAL,
     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
     FOREIGN KEY (driver_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -106,11 +125,68 @@ def get_connection(db_path: Optional[Union[str, Path]] = None) -> Iterator[sqlit
         conn.close()
 
 
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently add new columns/indexes to pre-existing SQLite databases."""
+    cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(users)").fetchall()
+    }
+    if "employer_id" not in cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN employer_id INTEGER REFERENCES users(id) ON DELETE SET NULL;"
+        )
+    if "profile_image" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN profile_image TEXT;")
+
+    sess_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+    }
+    if "distance_km" not in sess_cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN distance_km REAL NOT NULL DEFAULT 0.0;"
+        )
+    if "avg_speed_kmh" not in sess_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN avg_speed_kmh REAL;")
+    if "max_speed_kmh" not in sess_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN max_speed_kmh REAL;")
+
+    ev_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(telemetry_events)").fetchall()
+    }
+    if "latitude" not in ev_cols:
+        conn.execute("ALTER TABLE telemetry_events ADD COLUMN latitude REAL;")
+    if "longitude" not in ev_cols:
+        conn.execute("ALTER TABLE telemetry_events ADD COLUMN longitude REAL;")
+    if "speed_kmh" not in ev_cols:
+        conn.execute("ALTER TABLE telemetry_events ADD COLUMN speed_kmh REAL;")
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_users_employer ON users(employer_id);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_driver_employers_driver ON driver_employers(driver_id);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_driver_employers_employer ON driver_employers(employer_id);"
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO driver_employers (driver_id, employer_id, status, created_at)
+        SELECT id, employer_id, 'ACTIVE', created_at
+        FROM users
+        WHERE role = 'driver' AND employer_id IS NOT NULL
+        """
+    )
+
+
 def init_db(db_path: Optional[Union[str, Path]] = None) -> Path:
     """Create schema tables and indexes idempotently; returns resolved DB path."""
     resolved = _resolve_path(db_path)
     with get_connection(resolved) as conn:
         conn.executescript(SCHEMA_SQL)
+        _migrate_schema(conn)
     return resolved
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import base64
 import math
 import os
 from pathlib import Path
@@ -33,6 +34,8 @@ from app.face_biometrics import (
     cosine_similarity,
     normalize_embedding,
 )
+from app.liveness import StillnessDetector, check_frame_liveness
+from app.gps import GPSProvider
 
 
 @dataclass
@@ -139,6 +142,7 @@ def test_onnx_models_load_and_extract_no_face() -> None:
     emb, status = bio.extract_embedding(blank)
     assert emb is None
     assert status == "NO_FACE"
+    assert bio.extract_profile_portrait_b64(blank) is None
 
 
 def test_dms_engine_adapter_blank_frame() -> None:
@@ -152,6 +156,51 @@ def test_dms_engine_adapter_blank_frame() -> None:
         assert telemetry["Alert"] == "OFF"
     finally:
         engine.close()
+
+
+def test_stillness_detector_and_frame_liveness() -> None:
+    # 1. Identical static frames must fail check_frame_liveness
+    static_frame = np.full((120, 160, 3), 128, dtype=np.uint8)
+    ok_static, msg_static = check_frame_liveness([static_frame] * 6)
+    assert ok_static is False
+    assert "static" in msg_static.lower() or "frozen" in msg_static.lower()
+
+    # 2. Frozen EAR + Head Pose over >10s triggers STILLNESS_ALERT
+    det = StillnessDetector(window_sec=12.0, min_samples=35, min_span_sec=10.0)
+    res = {}
+    for i in range(45):
+        res = det.update(now=float(i) * 0.3, ear=0.30, angles=(1.0, -0.5, 0.2))
+    assert res["status"] == "STILLNESS_ALERT"
+    assert res["is_still"] is True
+
+    # 3. Natural blink + subtle head pose variation passes as LIVE
+    det.reset()
+    for i in range(45):
+        ear_val = 0.16 if i in (18, 19, 20) else 0.30 + (i % 3) * 0.004
+        yaw_val = -2.0 + (i % 7) * 0.6
+        res = det.update(now=float(i) * 0.3, ear=ear_val, angles=(1.0, yaw_val, 0.2))
+    assert res["status"] == "LIVE"
+    assert res["is_still"] is False
+
+
+def test_gps_provider_simulation_and_off_mode() -> None:
+    gps = GPSProvider(mode="sim_highway", start_lat=31.2001, start_lon=29.9187)
+    t0 = time.monotonic()
+    fix1, d1 = gps.get_snapshot(now_mono=t0 + 2.0)
+    assert fix1 is not None
+    assert fix1.source == "SIM_HIGHWAY"
+    assert fix1.speed_kmh > 70.0
+    assert d1 > 0.0
+
+    fix2, d2 = gps.get_snapshot(now_mono=t0 + 5.0)
+    assert fix2 is not None
+    assert d2 > d1
+    assert (fix2.latitude, fix2.longitude) != (fix1.latitude, fix1.longitude)
+
+    gps.set_mode("off")
+    fix_off, d3 = gps.get_snapshot(now_mono=t0 + 7.0)
+    assert fix_off is None
+    assert d3 == d2
 
 
 # ---------------------------------------------------------------------------
@@ -288,22 +337,220 @@ def test_driver_api_client_full_session_flow(live_backend_url: str) -> None:
     assert emp_drivers[0]["full_name"] == "Test Driver"
     assert emp_drivers[0]["completed_sessions"] == 1
 
+    hist = client.list_driver_sessions(driver_id)
+    assert hist["ok"] is True
+    assert len(hist["data"]) == 1
+    assert hist["data"][0]["session_id"] == session_id
+    assert hist["data"][0]["status"] == "COMPLETED"
+
+
+def test_driver_api_client_employer_selection_and_profile(live_backend_url: str) -> None:
+    client = DriverApiClient(base_url=live_backend_url)
+    emb = _make_unit_vector(55)
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    png_data_uri = "data:image/png;base64," + base64.b64encode(tiny_png).decode("ascii")
+
+    emp1 = httpx.post(
+        f"{live_backend_url}/api/auth/employer/signup",
+        json={
+            "email": "alpha@fleet.io",
+            "password": "Password123!",
+            "full_name": "Alpha Boss",
+            "company_name": "Alpha Fleet",
+        },
+        timeout=5.0,
+    ).json()
+    emp2 = httpx.post(
+        f"{live_backend_url}/api/auth/employer/signup",
+        json={
+            "email": "beta@fleet.io",
+            "password": "Password123!",
+            "full_name": "Beta Boss",
+            "company_name": "Beta Fleet",
+        },
+        timeout=5.0,
+    ).json()
+
+    emps = client.list_employers()
+    assert emps["ok"] is True
+    assert len(emps["data"]) == 2
+
+    reg = client.signup_driver(
+        email="multi@fleet.io",
+        password="Password123!",
+        full_name="Multi Employer Driver",
+        license_number="CDL-M-01",
+        years_experience=6,
+        face_embedding=emb,
+        employer_id=emp2["id"],
+        profile_image=png_data_uri,
+    )
+    assert reg["ok"] is True, reg
+    drv = reg["data"]
+    assert drv["employer_id"] == emp2["id"]
+    assert drv["employer_name"] == "Beta Fleet"
+    assert drv["has_profile_image"] is True
+    assert drv["profile_image"] == png_data_uri
+
+    joined = client.add_driver_employer(drv["id"], emp1["id"], make_primary=True)
+    assert joined["ok"] is True
+    assert joined["data"]["employer_id"] == emp1["id"]
+    assert len(joined["data"]["employers"]) == 2
+
+    left = client.remove_driver_employer(drv["id"], emp2["id"])
+    assert left["ok"] is True
+    assert len(left["data"]["employers"]) == 1
+
 
 # ---------------------------------------------------------------------------
 # 4. PySide6 MainWindow Offscreen Launch & Clean Shutdown
 # ---------------------------------------------------------------------------
 
 
+def test_catered_voice_warnings_and_audio_player(tmp_path: Path) -> None:
+    from app.audio_alert import AlertAudioPlayer, resolve_voice_spec
+    from app.config import VOICE_WARNINGS, VOICES_DIR
+
+    expected_phrases = {
+        "Eating": "Stop eating, please.",
+        "Using Phone": "Stop using the phone, please.",
+        "Drinking": "Stop drinking, please. Keep your eyes on the road.",
+        "Drowsy": "Wake up! Drowsiness detected. Please pull over and rest.",
+        "Distracted": "Eyes on the road, please. Stay focused ahead.",
+    }
+    for state, phrase in expected_phrases.items():
+        spec = resolve_voice_spec(state)
+        assert spec is not None
+        assert spec["phrase"] == phrase
+        wav = VOICES_DIR / f"{spec['voice_key']}.wav"
+        assert wav.exists(), f"Missing generated voice asset: {wav}"
+
+    # Verify phone_at_ear specialization
+    ear_spec = resolve_voice_spec("Using Phone", phone_at_ear=True)
+    assert ear_spec is not None
+    assert ear_spec["voice_key"] == "phone_at_ear"
+    assert (VOICES_DIR / "phone_at_ear.wav").exists()
+
+    # Use empty temp dir so playback test stays fast and silent without hitting audio hardware
+    spoken: list[tuple[str, str]] = []
+    player = AlertAudioPlayer(
+        cooldown_sec=5.0,
+        global_min_gap_sec=0.8,
+        voices_dir=tmp_path,
+        on_spoken=lambda st, ph: spoken.append((st, ph)),
+    )
+    try:
+        player._play_fallback_chime = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+        player._speak_runtime_tts = lambda *_args, **_kwargs: False  # type: ignore[method-assign]
+
+        assert player.trigger("Normal", now=10.0) is False
+        assert player.trigger("Eating", now=10.0) is True
+        # Same state within cooldown is suppressed
+        assert player.trigger("Eating", now=11.0) is False
+        # Distinct violation after global gap triggers immediately
+        assert player.trigger("Using Phone", now=11.0) is True
+        # Same violation within global gap (< 0.8s) suppressed
+        assert player.trigger("Drinking", now=11.2) is False
+        player._queue.join()
+        # Mute blocks triggers
+        player.set_muted(True)
+        assert player.trigger("Drowsy", now=20.0) is False
+    finally:
+        player.close()
+
+    assert ("Eating", VOICE_WARNINGS["Eating"]["phrase"]) in spoken
+    assert ("Using Phone", VOICE_WARNINGS["Using Phone"]["phrase"]) in spoken
+
+
+def test_dms_engine_simulated_violations() -> None:
+    engine = DMSEngine(enable_yolo=False)
+    try:
+        blank = np.zeros((480, 640, 3), dtype=np.uint8)
+        for beh in ("Eating", "Using Phone", "Drinking", "Drowsy", "Distracted"):
+            _, tel = engine.process_frame(
+                blank, timestamp_ms=200, show_landmarks=False, simulated_behavior=beh
+            )
+            assert tel["Behavior"] == beh
+            assert tel["alert_bool"] is True
+            assert "ear_threshold" in tel
+            assert "subtle_fatigue" in tel
+            assert "phone_at_ear" in tel
+    finally:
+        engine.close()
+
+
 def test_pyside6_mainwindow_clean_launch_and_close(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QLocale
     from PySide6.QtWidgets import QApplication
     from app.styles import STARK_LIGHT_QSS
+    from app.ui.dialog_receipt import PostDriveReceiptDialog
     from app.ui.main_window import MainWindow
+    from app.ui.profile_dialog import ProfileDialog
 
+    QLocale.setDefault(QLocale.c())
     app = QApplication.instance() or QApplication([])
     app.setStyleSheet(STARK_LIGHT_QSS)
     win = MainWindow()
     win.show()
     app.processEvents()
+
+    # Test AuthView mode switching + theme toggling
+    win.auth_view._switch_mode(1)
+    assert win.auth_view.reg_age.text() == "28"
+    win.toggle_theme()
+    win.toggle_theme()
+
+    # Test CheckInView preserves real liveness error message without overwriting
+    driver = {
+        "id": 1,
+        "full_name": "Offscreen Driver",
+        "email": "offscreen@fleet.io",
+        "license_number": "CDL-OFF-1",
+        "years_experience": 2,
+        "has_face_enrolled": True,
+        "employers": [{"id": 9, "company_name": "Test Fleet", "full_name": "Boss", "is_primary": True}],
+    }
+    win._on_authenticated(driver)
+    win.checkin_view.stop_workers()
+    win.checkin_view._on_verify_finished(
+        {"ok": False, "message": "Stillness check failed: static/frozen image detected."}
+    )
+    assert "static/frozen image" in win.checkin_view.error_label.text()
+
+    # Test DriveView telemetry, calibrated EAR sync, and receipt modal
+    win.drive_view.start_session(driver, {"session_id": "sess_ui_1", "initial_cosine_similarity": 0.91})
+    win.drive_view.stop_workers()
+    win.drive_view._on_telemetry(
+        {
+            "Behavior": "Eating",
+            "EAR": 0.27,
+            "Head_Pose": "Down",
+            "head_pose_angles": (15.0, 2.0, 0.0),
+            "Confidence": 0.91,
+            "alert_bool": True,
+            "violation_title": "VIOLATION: EATING WHILE DRIVING",
+            "violation_subtitle": "Eating behavior detected - keep hands on wheel",
+            "calibrating": False,
+            "calibration_pct": 100.0,
+            "ear_threshold": 0.24,
+            "ear_calibrated": True,
+            "liveness_status": "LIVE",
+            "stillness_alert": False,
+            "subtle_fatigue": False,
+            "phone_at_ear": False,
+        }
+    )
+    assert win.drive_view.ear_spin.value() == pytest.approx(0.24, abs=1e-3)
+
+    rcp = PostDriveReceiptDialog({"session_id": "sess_ui_1", "safety_score": 92.0, "grade": "A"}, parent=win)
+    rcp.close()
+
+    dlg = ProfileDialog(win.api_client, driver, parent=win)
+    dlg.close()
     win.close()
     app.processEvents()

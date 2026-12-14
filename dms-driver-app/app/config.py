@@ -11,6 +11,8 @@ REPO_ROOT = BASE_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
 
 MODELS_DIR = BASE_DIR / "models"
+ASSETS_DIR = BASE_DIR / "assets"
+VOICES_DIR = ASSETS_DIR / "voices"
 YUNET_MODEL_NAME = "face_detection_yunet_2023mar.onnx"
 SFACE_MODEL_NAME = "face_recognition_sface_2021dec.onnx"
 YUNET_MODEL_PATH = MODELS_DIR / YUNET_MODEL_NAME
@@ -41,7 +43,71 @@ IDENTITY_CHECK_INTERVAL_SEC = 30
 IDENTITY_RETRY_MAX = 3
 IDENTITY_RETRY_INTERVAL_SEC = 1.5
 BATCH_FLUSH_INTERVAL_SEC = 3.0
-AUDIO_COOLDOWN_SEC = 3.0
+AUDIO_COOLDOWN_SEC = 4.5
+AUDIO_GLOBAL_MIN_GAP_SEC = 0.8
+
+VOICE_WARNINGS: dict[str, dict[str, object]] = {
+    "Eating": {
+        "voice_key": "eating",
+        "phrase": "Stop eating, please.",
+        "cooldown_sec": 5.0,
+        "notes": [(720, 110), (880, 120)],
+    },
+    "Using Phone": {
+        "voice_key": "using_phone",
+        "phrase": "Stop using the phone, please.",
+        "cooldown_sec": 4.5,
+        "notes": [(1150, 130), (950, 140)],
+    },
+    "PhoneAtEar": {
+        "voice_key": "phone_at_ear",
+        "phrase": "Stop using the phone, please. Use hands-free.",
+        "cooldown_sec": 4.5,
+        "notes": [(1150, 130), (950, 140)],
+    },
+    "Drinking": {
+        "voice_key": "drinking",
+        "phrase": "Stop drinking, please. Keep your eyes on the road.",
+        "cooldown_sec": 5.0,
+        "notes": [(800, 110), (920, 120)],
+    },
+    "Drowsy": {
+        "voice_key": "drowsy",
+        "phrase": "Wake up! Drowsiness detected. Please pull over and rest.",
+        "cooldown_sec": 5.0,
+        "notes": [(1500, 160), (1500, 160), (1750, 220)],
+    },
+    "SubtleFatigue": {
+        "voice_key": "subtle_fatigue",
+        "phrase": "Fatigue detected. Stay alert and consider resting.",
+        "cooldown_sec": 10.0,
+        "notes": [(680, 180)],
+    },
+    "Distracted": {
+        "voice_key": "distracted",
+        "phrase": "Eyes on the road, please. Stay focused ahead.",
+        "cooldown_sec": 4.5,
+        "notes": [(1000, 150), (1000, 150)],
+    },
+    "No Driver": {
+        "voice_key": "no_driver",
+        "phrase": "Driver not detected. Please return to the seat.",
+        "cooldown_sec": 4.5,
+        "notes": [(1800, 150), (1350, 150)],
+    },
+    "Possible Child": {
+        "voice_key": "possible_child",
+        "phrase": "Caution. Secondary passenger detected in cabin.",
+        "cooldown_sec": 10.0,
+        "notes": [(760, 140)],
+    },
+    "Stillness": {
+        "voice_key": "stillness",
+        "phrase": "Static face detected. Please blink or move naturally.",
+        "cooldown_sec": 6.5,
+        "notes": [(1100, 140), (880, 140)],
+    },
+}
 
 BEHAVIOR_COLORS: dict[str, str] = {
     "Normal": "#15803D",

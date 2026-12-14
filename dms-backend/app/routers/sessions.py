@@ -20,7 +20,7 @@ from app.schemas import (
     SessionStartResponse,
     SessionSummaryOut,
 )
-from app.scoring import compute_identity_metrics, compute_safety_metrics
+from app.scoring import compute_gps_metrics, compute_identity_metrics, compute_safety_metrics
 from app.security import deserialize_embedding, verify_face_embedding
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
@@ -161,6 +161,9 @@ def ingest_events(session_id: str, payload: EventBatchRequest) -> EventBatchResp
                 ev.confidence,
                 int(ev.alert),
                 ev.duration_sec,
+                ev.latitude,
+                ev.longitude,
+                ev.speed_kmh,
             )
             for ev in payload.events
         ]
@@ -168,9 +171,10 @@ def ingest_events(session_id: str, payload: EventBatchRequest) -> EventBatchResp
             """
             INSERT INTO telemetry_events (
                 session_id, driver_id, timestamp, behavior,
-                ear, head_pose, confidence, alert, duration_sec
+                ear, head_pose, confidence, alert, duration_sec,
+                latitude, longitude, speed_kmh
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows_to_insert,
         )
@@ -272,7 +276,8 @@ def end_session(
         events = conn.execute(
             """
             SELECT session_id, driver_id, timestamp, behavior, ear,
-                   head_pose, confidence, alert, duration_sec
+                   head_pose, confidence, alert, duration_sec,
+                   latitude, longitude, speed_kmh
             FROM telemetry_events
             WHERE session_id = ?
             ORDER BY timestamp ASC, id ASC
@@ -292,6 +297,7 @@ def end_session(
 
         safety = compute_safety_metrics(events)
         identity = compute_identity_metrics(checks)
+        gps = compute_gps_metrics(events)
 
         conn.execute(
             """
@@ -300,6 +306,9 @@ def end_session(
                 ended_at = ?,
                 total_events = ?,
                 duration_sec = ?,
+                distance_km = ?,
+                avg_speed_kmh = ?,
+                max_speed_kmh = ?,
                 safety_score = ?,
                 grade = ?,
                 risk_tier = ?,
@@ -311,6 +320,9 @@ def end_session(
                 ended_at,
                 safety["total_events"],
                 safety["duration_sec"],
+                gps["distance_km"] or 0.0,
+                gps["avg_speed_kmh"],
+                gps["max_speed_kmh"],
                 safety["safety_score"],
                 safety["grade"],
                 safety["risk_tier"],
@@ -333,6 +345,9 @@ def end_session(
         initial_cosine_score=updated["initial_cosine_score"],
         total_events=updated["total_events"],
         duration_sec=updated["duration_sec"],
+        distance_km=float(updated["distance_km"] or 0.0),
+        avg_speed_kmh=updated["avg_speed_kmh"],
+        max_speed_kmh=updated["max_speed_kmh"],
         safety_score=updated["safety_score"],
         grade=updated["grade"],
         risk_tier=updated["risk_tier"],
@@ -377,6 +392,9 @@ def list_driver_own_sessions(driver_id: int) -> list[SessionSummaryOut]:
             initial_cosine_score=r["initial_cosine_score"],
             total_events=r["total_events"],
             duration_sec=r["duration_sec"],
+            distance_km=float(r["distance_km"] or 0.0),
+            avg_speed_kmh=r["avg_speed_kmh"],
+            max_speed_kmh=r["max_speed_kmh"],
             safety_score=r["safety_score"],
             grade=r["grade"],
             risk_tier=r["risk_tier"],

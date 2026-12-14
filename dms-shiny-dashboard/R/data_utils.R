@@ -18,8 +18,15 @@ empty_drivers_tibble <- function() {
     license_number           = character(0),
     years_experience         = integer(0),
     has_face_enrolled        = logical(0),
+    employer_id              = integer(0),
+    employer_name            = character(0),
+    employers_label          = character(0),
+    employer_ids_csv         = character(0),
+    has_profile_image        = logical(0),
+    profile_image            = character(0),
     completed_sessions       = integer(0),
     total_drive_duration_sec = numeric(0),
+    total_distance_km        = numeric(0),
     drive_time_fmt           = character(0),
     total_completed_events   = integer(0),
     safety_score             = numeric(0),
@@ -43,6 +50,9 @@ empty_sessions_tibble <- function() {
     Total_Events       = integer(0),
     Duration_Sec       = numeric(0),
     Duration_Fmt       = character(0),
+    Distance_Km        = numeric(0),
+    Avg_Speed_Kmh      = numeric(0),
+    Max_Speed_Kmh      = numeric(0),
     Safety_Score       = numeric(0),
     Grade              = character(0),
     Risk_Tier          = character(0),
@@ -70,6 +80,9 @@ empty_events_tibble <- function() {
     Confidence    = numeric(0),
     Alert         = factor(character(0), levels = c("ON", "OFF")),
     Duration_Sec  = numeric(0),
+    Latitude      = numeric(0),
+    Longitude     = numeric(0),
+    Speed_Kmh     = numeric(0),
     Session_Start = as.POSIXct(numeric(0), origin = "1970-01-01", tz = "UTC"),
     Elapsed_Sec   = numeric(0),
     Is_Risky      = logical(0)
@@ -228,6 +241,34 @@ parse_drivers_json <- function(items) {
   }
   rows <- lapply(items, function(d) {
     dur <- as.numeric(d$total_drive_duration_sec %||% 0)
+    emp_list <- d$employers %||% list()
+    emp_names <- vapply(emp_list, function(e) {
+      comp <- trimws(as.character(e$company_name %||% ""))
+      fname <- trimws(as.character(e$full_name %||% ""))
+      if (nzchar(comp)) comp else fname
+    }, character(1))
+    emp_names <- emp_names[nzchar(emp_names)]
+    emp_ids <- vapply(emp_list, function(e) as.character(e$id %||% ""), character(1))
+    emp_ids <- emp_ids[nzchar(emp_ids)]
+    primary_emp <- trimws(as.character(d$employer_name %||% ""))
+    employers_lbl <- if (length(emp_names) > 0) {
+      paste(emp_names, collapse = ", ")
+    } else if (nzchar(primary_emp)) {
+      primary_emp
+    } else {
+      "Open Pool"
+    }
+    if (length(emp_ids) == 0 && !is.null(d$employer_id)) {
+      emp_ids <- as.character(d$employer_id)
+    }
+
+    prof_img <- d$profile_image
+    prof_img_chr <- if (is.null(prof_img) || !nzchar(as.character(prof_img))) {
+      NA_character_
+    } else {
+      as.character(prof_img)
+    }
+
     tibble::tibble(
       driver_id                = as.integer(d$driver_id %||% NA_integer_),
       full_name                = as.character(d$full_name %||% ""),
@@ -235,8 +276,15 @@ parse_drivers_json <- function(items) {
       license_number           = as.character(d$license_number %||% "--"),
       years_experience         = as.integer(d$years_experience %||% 0L),
       has_face_enrolled        = isTRUE(d$has_face_enrolled),
+      employer_id              = if (is.null(d$employer_id)) NA_integer_ else as.integer(d$employer_id),
+      employer_name            = if (nzchar(primary_emp)) primary_emp else "Open Pool",
+      employers_label          = employers_lbl,
+      employer_ids_csv         = paste(emp_ids, collapse = ","),
+      has_profile_image        = isTRUE(d$has_profile_image) || !is.na(prof_img_chr),
+      profile_image            = prof_img_chr,
       completed_sessions       = as.integer(d$completed_sessions %||% 0L),
       total_drive_duration_sec = dur,
+      total_distance_km        = round(as.numeric(d$total_distance_km %||% 0), 2),
       drive_time_fmt           = format_duration(dur),
       total_completed_events   = as.integer(d$total_completed_events %||% 0L),
       safety_score             = if (is.null(d$safety_score)) NA_real_ else round(as.numeric(d$safety_score), 1),
@@ -249,6 +297,33 @@ parse_drivers_json <- function(items) {
     )
   })
   dplyr::bind_rows(rows)
+}
+
+safe_driver_avatar_html <- function(profile_image, full_name, size_class = "dms-avatar-thumb") {
+  is_valid_uri <- !is.null(profile_image) &&
+    !is.na(profile_image) &&
+    grepl("^data:image/(jpeg|png);base64,[A-Za-z0-9+/=]+$", profile_image)
+  if (is_valid_uri) {
+    alt_txt <- htmltools::htmlEscape(as.character(full_name %||% "Driver"))
+    return(sprintf('<img src="%s" class="%s" alt="%s">', profile_image, size_class, alt_txt))
+  }
+  parts <- strsplit(trimws(as.character(full_name %||% "")), "\\s+")[[1]]
+  parts <- parts[nzchar(parts)]
+  initials <- if (length(parts) == 0) {
+    "DR"
+  } else if (length(parts) == 1) {
+    toupper(substr(parts[1], 1, 2))
+  } else {
+    toupper(paste0(substr(parts[1], 1, 1), substr(parts[length(parts)], 1, 1)))
+  }
+  fb_class <- if (grepl("profile", size_class, fixed = TRUE)) {
+    "dms-avatar-fallback dms-avatar-profile"
+  } else if (grepl("lg", size_class, fixed = TRUE)) {
+    "dms-avatar-fallback dms-avatar-lg"
+  } else {
+    "dms-avatar-fallback"
+  }
+  sprintf('<span class="%s">%s</span>', fb_class, htmltools::htmlEscape(initials))
 }
 
 parse_completed_sessions_json <- function(items) {
@@ -272,6 +347,9 @@ parse_completed_sessions_json <- function(items) {
       Total_Events       = tot_ev,
       Duration_Sec       = round(dur, 1),
       Duration_Fmt       = format_duration(dur),
+      Distance_Km        = round(as.numeric(s$distance_km %||% 0), 2),
+      Avg_Speed_Kmh      = if (is.null(s$avg_speed_kmh)) NA_real_ else round(as.numeric(s$avg_speed_kmh), 1),
+      Max_Speed_Kmh      = if (is.null(s$max_speed_kmh)) NA_real_ else round(as.numeric(s$max_speed_kmh), 1),
       Safety_Score       = if (is.null(s$safety_score)) NA_real_ else round(as.numeric(s$safety_score), 1),
       Grade              = if (is.null(s$grade)) "--" else as.character(s$grade),
       Risk_Tier          = if (is.null(s$risk_tier)) "Unrated" else as.character(s$risk_tier),
@@ -302,7 +380,10 @@ parse_events_json <- function(items) {
       Head_Pose    = if (is.null(ev$head_pose)) "" else as.character(ev$head_pose),
       Confidence   = if (is.null(ev$confidence)) NA_real_ else as.numeric(ev$confidence),
       Alert        = if (isTRUE(ev$alert)) "ON" else "OFF",
-      Duration_Sec = if (is.null(ev$duration_sec)) 1.0 else as.numeric(ev$duration_sec)
+      Duration_Sec = if (is.null(ev$duration_sec)) 1.0 else as.numeric(ev$duration_sec),
+      Latitude     = if (is.null(ev$latitude)) NA_real_ else as.numeric(ev$latitude),
+      Longitude    = if (is.null(ev$longitude)) NA_real_ else as.numeric(ev$longitude),
+      Speed_Kmh    = if (is.null(ev$speed_kmh)) NA_real_ else as.numeric(ev$speed_kmh)
     )
   }))
 
@@ -405,6 +486,9 @@ validate_dms_schema <- function(df, require_ground_truth = FALSE) {
 
 normalize_dms_data <- function(df, require_ground_truth = FALSE) {
   has_id <- "id" %in% names(df)
+  has_lat <- "Latitude" %in% names(df)
+  has_lon <- "Longitude" %in% names(df)
+  has_spd <- "Speed_Kmh" %in% names(df)
   out <- df |>
     dplyr::mutate(
       id            = if (has_id) as.integer(.data$id) else seq_len(dplyr::n()),
@@ -421,7 +505,10 @@ normalize_dms_data <- function(df, require_ground_truth = FALSE) {
       ),
       Head_Pose     = factor(classify_head_pose(.data$Raw_Head_Pose)),
       Confidence    = pmin(1.0, pmax(0.0, suppressWarnings(as.numeric(.data$Confidence)))),
-      Alert         = normalize_alert_values(.data$Alert)
+      Alert         = normalize_alert_values(.data$Alert),
+      Latitude      = if (has_lat) suppressWarnings(as.numeric(.data$Latitude)) else NA_real_,
+      Longitude     = if (has_lon) suppressWarnings(as.numeric(.data$Longitude)) else NA_real_,
+      Speed_Kmh     = if (has_spd) suppressWarnings(as.numeric(.data$Speed_Kmh)) else NA_real_
     ) |>
     dplyr::filter(
       !is.na(.data$Session_ID),
@@ -651,6 +738,22 @@ compute_driver_score <- function(df, gap_sec = 5.0) {
   )
 }
 
+haversine_km_vec <- function(lats, lons) {
+  valid <- !is.na(lats) & !is.na(lons)
+  lats <- lats[valid]
+  lons <- lons[valid]
+  n <- length(lats)
+  if (n < 2L) return(0.0)
+  r <- 6371.0
+  p1 <- lats[-n] * pi / 180
+  p2 <- lats[-1L] * pi / 180
+  dp <- (lats[-1L] - lats[-n]) * pi / 180
+  dl <- (lons[-1L] - lons[-n]) * pi / 180
+  a <- sin(dp / 2)^2 + cos(p1) * cos(p2) * sin(dl / 2)^2
+  steps <- 2 * r * atan2(sqrt(a), sqrt(pmax(0, 1 - a)))
+  round(sum(steps[steps <= 5.0], na.rm = TRUE), 2)
+}
+
 compute_session_summary <- function(df, identity_checks_df = NULL) {
   if (nrow(df) == 0) {
     return(tibble::tibble())
@@ -668,13 +771,18 @@ compute_session_summary <- function(df, identity_checks_df = NULL) {
         id_pct <- round(100 * mean(chk_sub$Is_Match, na.rm = TRUE), 1)
       }
     }
+    dist_km <- haversine_km_vec(sdf$Latitude, sdf$Longitude)
+    spd_valid <- sdf$Speed_Kmh[!is.na(sdf$Speed_Kmh)]
+    avg_spd <- if (length(spd_valid) > 0) round(mean(spd_valid), 1) else NA_real_
     tibble::tibble(
       Session_ID         = sid,
       Safety_Score       = ds$score,
       Grade              = ds$grade,
       Violation_Episodes = ds$violation_episodes,
       Top_Violation      = top_b,
-      Identity_Match_Pct = id_pct
+      Identity_Match_Pct = id_pct,
+      Distance_Km        = dist_km,
+      Avg_Speed_Kmh      = avg_spd
     )
   }) |>
     dplyr::bind_rows()

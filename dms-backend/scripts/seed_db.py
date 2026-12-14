@@ -16,7 +16,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from app.config import FACE_EMBEDDING_DIM, SFACE_COSINE_THRESHOLD, get_db_path
 from app.database import get_connection, init_db, reset_db
-from app.scoring import compute_identity_metrics, compute_safety_metrics
+from app.scoring import compute_gps_metrics, compute_identity_metrics, compute_safety_metrics
 from app.security import hash_password, normalize_embedding, serialize_embedding
 
 
@@ -44,9 +44,21 @@ def _generate_session_events(
         for idx in range(start_idx, min(end_idx, num_events)):
             segment_map[idx] = beh
 
+    base_lat = 31.2001 + (seed % 7) * 0.015
+    base_lon = 29.9187 + (seed % 5) * 0.018
+    lat = base_lat
+    lon = base_lon
+    heading = (seed % 360) * 0.0174533
+
     for i in range(num_events):
         behavior = segment_map.get(i, "Normal")
         ts = (start_dt + timedelta(seconds=i * step_seconds)).isoformat(timespec="milliseconds")
+        # Smooth realistic speed & gentle road curve
+        speed_kmh = round(max(18.0, min(105.0, 58.0 + 18.0 * rng.uniform(-0.6, 0.8) + (i % 15) * 0.7)), 1)
+        dist_step_deg = (speed_kmh * (step_seconds / 3600.0)) / 111.0
+        heading += rng.uniform(-0.04, 0.05)
+        lat = round(lat + dist_step_deg * (0.7 if (i // 25) % 2 == 0 else 0.4), 6)
+        lon = round(lon + dist_step_deg * (0.6 if (i // 30) % 2 == 0 else -0.35), 6)
 
         if behavior == "Normal":
             ear = round(rng.uniform(0.27, 0.35), 4)
@@ -108,6 +120,9 @@ def _generate_session_events(
                 "confidence": conf,
                 "alert": alert,
                 "duration_sec": step_seconds,
+                "latitude": lat,
+                "longitude": lon,
+                "speed_kmh": speed_kmh,
             }
         )
 
@@ -192,6 +207,7 @@ def seed_database(
             "full_name": "Marcus Vance",
             "license_number": "CDL-A-88412",
             "years_experience": 9,
+            "employer_email": "hr@fleetguard.io",
             "emb_seed": 101,
             "sessions": [
                 {
@@ -232,6 +248,7 @@ def seed_database(
             "full_name": "Elena Rostova",
             "license_number": "CDL-B-44901",
             "years_experience": 5,
+            "employer_email": "hr@fleetguard.io",
             "emb_seed": 202,
             "sessions": [
                 {
@@ -289,6 +306,7 @@ def seed_database(
             "full_name": "Devon Brooks",
             "license_number": "CDL-A-31094",
             "years_experience": 3,
+            "employer_email": "hr@fleetguard.io",
             "emb_seed": 303,
             "sessions": [
                 {
@@ -346,6 +364,7 @@ def seed_database(
             "full_name": "Tariq Al-Mansoor",
             "license_number": "CDL-B-77215",
             "years_experience": 2,
+            "employer_email": "safety@northstarfreight.com",
             "emb_seed": 404,
             "sessions": [
                 {
@@ -390,6 +409,7 @@ def seed_database(
             "full_name": "Chloe Park",
             "license_number": "CDL-A-55820",
             "years_experience": 6,
+            "employer_email": "safety@northstarfreight.com",
             "emb_seed": 505,
             "sessions": [
                 {
@@ -422,18 +442,20 @@ def seed_database(
     created_checks = 0
 
     with get_connection(resolved) as conn:
+        employer_id_by_email: dict[str, int] = {}
         for emp in employers:
             existing = conn.execute(
                 "SELECT id FROM users WHERE email = ?", (emp["email"],)
             ).fetchone()
             if existing is None:
-                conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO users (
                         email, password_hash, role, full_name, company_name,
-                        license_number, years_experience, face_embedding, created_at
+                        license_number, years_experience, face_embedding,
+                        employer_id, profile_image, created_at
                     )
-                    VALUES (?, ?, 'employer', ?, ?, NULL, 0, NULL, ?)
+                    VALUES (?, ?, 'employer', ?, ?, NULL, 0, NULL, NULL, NULL, ?)
                     """,
                     (
                         emp["email"],
@@ -443,21 +465,29 @@ def seed_database(
                         emp["created_at"],
                     ),
                 )
+                employer_id_by_email[emp["email"]] = int(cur.lastrowid)
                 created_users += 1
+            else:
+                employer_id_by_email[emp["email"]] = int(existing["id"])
 
         for drv_idx, drv in enumerate(drivers_spec, start=1):
             existing = conn.execute(
                 "SELECT id FROM users WHERE email = ?", (drv["email"],)
             ).fetchone()
+            emp_id = employer_id_by_email.get(drv.get("employer_email", ""))
+            drv_created_at = (base_time - timedelta(days=14 - drv_idx)).isoformat(
+                timespec="milliseconds"
+            )
             if existing is None:
                 emb_json = serialize_embedding(_make_embedding(drv["emb_seed"]))
                 cursor = conn.execute(
                     """
                     INSERT INTO users (
                         email, password_hash, role, full_name, company_name,
-                        license_number, years_experience, face_embedding, created_at
+                        license_number, years_experience, face_embedding,
+                        employer_id, profile_image, created_at
                     )
-                    VALUES (?, ?, 'driver', ?, NULL, ?, ?, ?, ?)
+                    VALUES (?, ?, 'driver', ?, NULL, ?, ?, ?, ?, NULL, ?)
                     """,
                     (
                         drv["email"],
@@ -466,12 +496,21 @@ def seed_database(
                         drv["license_number"],
                         drv["years_experience"],
                         emb_json,
-                        (base_time - timedelta(days=14 - drv_idx)).isoformat(
-                            timespec="milliseconds"
-                        ),
+                        emp_id,
+                        drv_created_at,
                     ),
                 )
                 driver_id = int(cursor.lastrowid)
+                if emp_id is not None:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO driver_employers (
+                            driver_id, employer_id, status, created_at
+                        )
+                        VALUES (?, ?, 'ACTIVE', ?)
+                        """,
+                        (driver_id, emp_id, drv_created_at),
+                    )
                 created_users += 1
             else:
                 driver_id = int(existing["id"])
@@ -511,16 +550,18 @@ def seed_database(
                 )
                 safety = compute_safety_metrics(events) if is_completed else None
                 identity = compute_identity_metrics(checks) if is_completed else None
+                gps = compute_gps_metrics(events) if is_completed else None
 
                 conn.execute(
                     """
                     INSERT INTO sessions (
                         id, driver_id, status, started_at, ended_at,
                         initial_face_verified, initial_cosine_score,
-                        total_events, duration_sec, safety_score, grade,
+                        total_events, duration_sec, distance_km,
+                        avg_speed_kmh, max_speed_kmh, safety_score, grade,
                         risk_tier, identity_match_pct, notes
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         s_spec["id"],
@@ -532,6 +573,9 @@ def seed_database(
                         checks[0]["cosine_similarity"],
                         len(events),
                         round(total_dur, 1),
+                        gps["distance_km"] if gps else 0.0,
+                        gps["avg_speed_kmh"] if gps else None,
+                        gps["max_speed_kmh"] if gps else None,
                         safety["safety_score"] if safety else None,
                         safety["grade"] if safety else None,
                         safety["risk_tier"] if safety else None,
@@ -545,9 +589,10 @@ def seed_database(
                     """
                     INSERT INTO telemetry_events (
                         session_id, driver_id, timestamp, behavior,
-                        ear, head_pose, confidence, alert, duration_sec
+                        ear, head_pose, confidence, alert, duration_sec,
+                        latitude, longitude, speed_kmh
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -560,6 +605,9 @@ def seed_database(
                             ev["confidence"],
                             int(ev["alert"]),
                             ev["duration_sec"],
+                            ev["latitude"],
+                            ev["longitude"],
+                            ev["speed_kmh"],
                         )
                         for ev in events
                     ],

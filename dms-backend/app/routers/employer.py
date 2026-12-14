@@ -3,34 +3,46 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime, timezone
 import sqlite3
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 
 from app.database import get_connection
+from app.relations import (
+    fetch_driver_employers_map,
+    link_driver_employer,
+    unlink_driver_employer,
+)
 from app.schemas import (
     CompletedEventsResponse,
     CompletedIdentityChecksResponse,
     DriverDirectoryItem,
     DriverSummaryResponse,
+    EmployerSummary,
     IdentityCheckResponse,
     IdentitySummaryOut,
     SessionSummaryOut,
     TelemetryEventOut,
     ViolationBreakdownItem,
 )
-from app.scoring import compute_identity_metrics, compute_safety_metrics
+from app.scoring import compute_gps_metrics, compute_identity_metrics, compute_safety_metrics
+from app.security import decode_profile_image
 
 router = APIRouter(prefix="/employer", tags=["employer"])
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
 def _verify_employer_role(
     x_user_id: Optional[int] = Header(default=None, alias="X-User-Id"),
-) -> None:
+) -> Optional[int]:
     """Enforce employer role when X-User-Id header is supplied by the client."""
     if x_user_id is None:
-        return
+        return None
     with get_connection() as conn:
         user = conn.execute(
             "SELECT id, role FROM users WHERE id = ?", (x_user_id,)
@@ -45,6 +57,89 @@ def _verify_employer_role(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Employer role required to access hiring portal endpoints.",
         )
+    return int(user["id"])
+
+
+def _require_employer_id(
+    viewer_employer_id: Optional[int] = Depends(_verify_employer_role),
+) -> int:
+    if viewer_employer_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="X-User-Id header required for fleet roster actions.",
+        )
+    return viewer_employer_id
+
+
+def _build_driver_directory_item(
+    drv: sqlite3.Row,
+    drv_employers: list[EmployerSummary],
+    d_sessions: list[sqlite3.Row],
+    d_events: list[sqlite3.Row],
+    d_checks: list[sqlite3.Row],
+) -> DriverDirectoryItem:
+    if d_sessions:
+        safety = compute_safety_metrics(d_events)
+        identity = compute_identity_metrics(d_checks)
+        safety_score = safety["safety_score"]
+        drv_grade = safety["grade"]
+        risk_tier = safety["risk_tier"]
+        total_dur = round(sum(float(s["duration_sec"] or 0.0) for s in d_sessions), 1)
+        total_dist = round(sum(float(s["distance_km"] or 0.0) for s in d_sessions), 2)
+        total_ev = sum(int(s["total_events"] or 0) for s in d_sessions)
+        id_match_pct = identity["identity_match_pct"]
+        id_mismatches = identity["failed_checks"]
+        top_viol = safety["top_violation"]
+        last_completed = max(
+            (s["ended_at"] or s["started_at"] for s in d_sessions), default=None
+        )
+    else:
+        safety_score = None
+        drv_grade = None
+        risk_tier = None
+        total_dur = 0.0
+        total_dist = 0.0
+        total_ev = 0
+        id_match_pct = None
+        id_mismatches = 0
+        top_viol = None
+        last_completed = None
+
+    primary_emp_id = drv["employer_id"]
+    primary_emp_name = None
+    if primary_emp_id is not None:
+        match = next((e for e in drv_employers if e.id == primary_emp_id), None)
+        if match is not None:
+            primary_emp_name = match.company_name or match.full_name
+    elif drv_employers:
+        primary_emp_id = drv_employers[0].id
+        primary_emp_name = drv_employers[0].company_name or drv_employers[0].full_name
+
+    profile_img = drv["profile_image"]
+    return DriverDirectoryItem(
+        driver_id=int(drv["id"]),
+        full_name=drv["full_name"],
+        email=drv["email"],
+        license_number=drv["license_number"],
+        years_experience=drv["years_experience"],
+        has_face_enrolled=bool(drv["face_embedding"]),
+        employer_id=primary_emp_id,
+        employer_name=primary_emp_name,
+        employers=drv_employers,
+        has_profile_image=bool(profile_img),
+        profile_image=profile_img,
+        completed_sessions=len(d_sessions),
+        total_drive_duration_sec=total_dur,
+        total_distance_km=total_dist,
+        total_completed_events=total_ev,
+        safety_score=safety_score,
+        grade=drv_grade,
+        risk_tier=risk_tier,
+        identity_match_pct=id_match_pct,
+        identity_mismatches=id_mismatches,
+        top_violation=top_viol,
+        last_completed_at=last_completed,
+    )
 
 
 def _require_driver(conn: sqlite3.Connection, driver_id: int) -> sqlite3.Row:
@@ -89,7 +184,6 @@ def _require_completed_session(
 @router.get(
     "/drivers",
     response_model=list[DriverDirectoryItem],
-    dependencies=[Depends(_verify_employer_role)],
 )
 def list_drivers(
     grade: Optional[str] = Query(default=None, min_length=1, max_length=2),
@@ -97,12 +191,19 @@ def list_drivers(
     min_experience: Optional[int] = Query(default=None, ge=0),
     min_identity_match: Optional[float] = Query(default=None, ge=0.0, le=100.0),
     search: Optional[str] = Query(default=None, max_length=120),
+    scope: Literal["my_and_open", "my_fleet", "open_pool", "all"] = Query(
+        default="my_and_open"
+    ),
+    viewer_employer_id: Optional[int] = Depends(_verify_employer_role),
 ) -> list[DriverDirectoryItem]:
     """Read-only driver hiring directory aggregated strictly from COMPLETED sessions."""
     with get_connection() as conn:
         driver_rows = conn.execute(
             "SELECT * FROM users WHERE role = 'driver' ORDER BY full_name ASC, id ASC"
         ).fetchall()
+
+        driver_ids = [int(r["id"]) for r in driver_rows]
+        employers_by_driver = fetch_driver_employers_map(conn, driver_ids)
 
         completed_sessions = conn.execute(
             """
@@ -149,79 +250,119 @@ def list_drivers(
 
     directory: list[DriverDirectoryItem] = []
     for drv in driver_rows:
+        d_id = int(drv["id"])
+        drv_employers = employers_by_driver.get(d_id, [])
+        affiliated_ids = {e.id for e in drv_employers}
+        if drv["employer_id"] is not None:
+            affiliated_ids.add(int(drv["employer_id"]))
+
+        if viewer_employer_id is not None:
+            if scope == "my_fleet" and viewer_employer_id not in affiliated_ids:
+                continue
+            if scope == "open_pool" and affiliated_ids:
+                continue
+            if (
+                scope == "my_and_open"
+                and affiliated_ids
+                and viewer_employer_id not in affiliated_ids
+            ):
+                continue
+        elif scope == "open_pool" and affiliated_ids:
+            continue
+
         if search_filter:
             haystack = " ".join(
                 filter(
                     None,
-                    [drv["full_name"], drv["email"], drv["license_number"]],
+                    [
+                        drv["full_name"],
+                        drv["email"],
+                        drv["license_number"],
+                        *(e.company_name or e.full_name for e in drv_employers),
+                    ],
                 )
             ).lower()
             if search_filter not in haystack:
                 continue
 
-        d_id = drv["id"]
-        d_sessions = sessions_by_driver.get(d_id, [])
-        d_events = events_by_driver.get(d_id, [])
-        d_checks = checks_by_driver.get(d_id, [])
+        item = _build_driver_directory_item(
+            drv,
+            drv_employers,
+            sessions_by_driver.get(d_id, []),
+            events_by_driver.get(d_id, []),
+            checks_by_driver.get(d_id, []),
+        )
 
-        if d_sessions:
-            safety = compute_safety_metrics(d_events)
-            identity = compute_identity_metrics(d_checks)
-            safety_score = safety["safety_score"]
-            drv_grade = safety["grade"]
-            risk_tier = safety["risk_tier"]
-            total_dur = round(sum(float(s["duration_sec"] or 0.0) for s in d_sessions), 1)
-            total_ev = sum(int(s["total_events"] or 0) for s in d_sessions)
-            id_match_pct = identity["identity_match_pct"]
-            id_mismatches = identity["failed_checks"]
-            top_viol = safety["top_violation"]
-            last_completed = max(
-                (s["ended_at"] or s["started_at"] for s in d_sessions), default=None
-            )
-        else:
-            safety_score = None
-            drv_grade = None
-            risk_tier = None
-            total_dur = 0.0
-            total_ev = 0
-            id_match_pct = None
-            id_mismatches = 0
-            top_viol = None
-            last_completed = None
-
-        if grade_filter and drv_grade != grade_filter:
+        if grade_filter and item.grade != grade_filter:
             continue
-        if min_score is not None and (safety_score is None or safety_score < min_score):
+        if min_score is not None and (
+            item.safety_score is None or item.safety_score < min_score
+        ):
             continue
-        if min_experience is not None and drv["years_experience"] < min_experience:
+        if min_experience is not None and item.years_experience < min_experience:
             continue
         if min_identity_match is not None and (
-            id_match_pct is None or id_match_pct < min_identity_match
+            item.identity_match_pct is None
+            or item.identity_match_pct < min_identity_match
         ):
             continue
 
-        directory.append(
-            DriverDirectoryItem(
-                driver_id=d_id,
-                full_name=drv["full_name"],
-                email=drv["email"],
-                license_number=drv["license_number"],
-                years_experience=drv["years_experience"],
-                has_face_enrolled=bool(drv["face_embedding"]),
-                completed_sessions=len(d_sessions),
-                total_drive_duration_sec=total_dur,
-                total_completed_events=total_ev,
-                safety_score=safety_score,
-                grade=drv_grade,
-                risk_tier=risk_tier,
-                identity_match_pct=id_match_pct,
-                identity_mismatches=id_mismatches,
-                top_violation=top_viol,
-                last_completed_at=last_completed,
-            )
-        )
+        directory.append(item)
 
     return directory
+
+
+@router.post(
+    "/drivers/{driver_id}/claim",
+    response_model=DriverDirectoryItem,
+)
+def claim_driver_for_employer(
+    driver_id: int,
+    employer_id: int = Depends(_require_employer_id),
+) -> DriverDirectoryItem:
+    """Attach a driver to the signed-in employer's fleet."""
+    with get_connection() as conn:
+        _require_driver(conn, driver_id)
+        link_driver_employer(
+            conn,
+            driver_id=driver_id,
+            employer_id=employer_id,
+            make_primary=False,
+            created_at=_utc_now_iso(),
+        )
+    return get_driver_summary(driver_id).driver
+
+
+@router.delete(
+    "/drivers/{driver_id}/claim",
+    response_model=DriverDirectoryItem,
+)
+def release_driver_from_employer(
+    driver_id: int,
+    employer_id: int = Depends(_require_employer_id),
+) -> DriverDirectoryItem:
+    """Release a driver from the signed-in employer's fleet."""
+    with get_connection() as conn:
+        _require_driver(conn, driver_id)
+        unlink_driver_employer(conn, driver_id=driver_id, employer_id=employer_id)
+    return get_driver_summary(driver_id).driver
+
+
+@router.get(
+    "/drivers/{driver_id}/photo",
+    dependencies=[Depends(_verify_employer_role)],
+)
+def get_driver_photo(driver_id: int) -> Response:
+    """Serve raw JPEG/PNG bytes for a driver's registered profile photo."""
+    with get_connection() as conn:
+        drv = _require_driver(conn, driver_id)
+    if not drv["profile_image"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Driver does not have a profile photo.",
+        )
+    raw_bytes, media_type = decode_profile_image(drv["profile_image"])
+    return Response(content=raw_bytes, media_type=media_type)
 
 
 @router.get(
@@ -233,6 +374,7 @@ def get_driver_summary(driver_id: int) -> DriverSummaryResponse:
     """Return full COMPLETED-only safety and identity summary for one driver."""
     with get_connection() as conn:
         drv = _require_driver(conn, driver_id)
+        drv_employers = fetch_driver_employers_map(conn, [driver_id]).get(driver_id, [])
 
         d_sessions = conn.execute(
             """
@@ -246,7 +388,8 @@ def get_driver_summary(driver_id: int) -> DriverSummaryResponse:
         d_events = conn.execute(
             """
             SELECT e.id, e.session_id, e.driver_id, e.timestamp, e.behavior,
-                   e.ear, e.head_pose, e.confidence, e.alert, e.duration_sec
+                   e.ear, e.head_pose, e.confidence, e.alert, e.duration_sec,
+                   e.latitude, e.longitude, e.speed_kmh
             FROM telemetry_events e
             INNER JOIN sessions s ON s.id = e.session_id
             WHERE e.driver_id = ? AND s.status = 'COMPLETED'
@@ -284,6 +427,8 @@ def get_driver_summary(driver_id: int) -> DriverSummaryResponse:
         s_chk = checks_by_sess.get(s["id"], [])
         s_safety = compute_safety_metrics(s_ev)
         s_id = compute_identity_metrics(s_chk)
+        s_gps = compute_gps_metrics(s_ev)
+        dist_val = float(s["distance_km"]) if s["distance_km"] is not None else float(s_gps["distance_km"] or 0.0)
         session_items.append(
             SessionSummaryOut(
                 session_id=s["id"],
@@ -295,6 +440,9 @@ def get_driver_summary(driver_id: int) -> DriverSummaryResponse:
                 initial_cosine_score=s["initial_cosine_score"],
                 total_events=s["total_events"],
                 duration_sec=s["duration_sec"],
+                distance_km=dist_val,
+                avg_speed_kmh=s["avg_speed_kmh"] if s["avg_speed_kmh"] is not None else s_gps["avg_speed_kmh"],
+                max_speed_kmh=s["max_speed_kmh"] if s["max_speed_kmh"] is not None else s_gps["max_speed_kmh"],
                 safety_score=s["safety_score"] if s["safety_score"] is not None else s_safety["safety_score"],
                 grade=s["grade"] or s_safety["grade"],
                 risk_tier=s["risk_tier"] or s_safety["risk_tier"],
@@ -311,29 +459,8 @@ def get_driver_summary(driver_id: int) -> DriverSummaryResponse:
             )
         )
 
-    last_completed = max(
-        (s["ended_at"] or s["started_at"] for s in d_sessions), default=None
-    )
-
-    driver_item = DriverDirectoryItem(
-        driver_id=drv["id"],
-        full_name=drv["full_name"],
-        email=drv["email"],
-        license_number=drv["license_number"],
-        years_experience=drv["years_experience"],
-        has_face_enrolled=bool(drv["face_embedding"]),
-        completed_sessions=len(d_sessions),
-        total_drive_duration_sec=round(
-            sum(float(s["duration_sec"] or 0.0) for s in d_sessions), 1
-        ),
-        total_completed_events=sum(int(s["total_events"] or 0) for s in d_sessions),
-        safety_score=overall_safety["safety_score"] if overall_safety else None,
-        grade=overall_safety["grade"] if overall_safety else None,
-        risk_tier=overall_safety["risk_tier"] if overall_safety else None,
-        identity_match_pct=overall_identity["identity_match_pct"],
-        identity_mismatches=overall_identity["failed_checks"],
-        top_violation=overall_safety["top_violation"] if overall_safety else None,
-        last_completed_at=last_completed,
+    driver_item = _build_driver_directory_item(
+        drv, drv_employers, d_sessions, d_events, d_checks
     )
 
     breakdown_items = (
@@ -416,7 +543,8 @@ def get_driver_completed_events(
         rows = conn.execute(
             f"""
             SELECT e.id, e.session_id, e.driver_id, e.timestamp, e.behavior,
-                   e.ear, e.head_pose, e.confidence, e.alert, e.duration_sec
+                   e.ear, e.head_pose, e.confidence, e.alert, e.duration_sec,
+                   e.latitude, e.longitude, e.speed_kmh
             FROM telemetry_events e
             INNER JOIN sessions s ON s.id = e.session_id
             WHERE {where_clause}
@@ -442,6 +570,9 @@ def get_driver_completed_events(
                 confidence=r["confidence"],
                 alert=bool(r["alert"]),
                 duration_sec=r["duration_sec"],
+                latitude=r["latitude"],
+                longitude=r["longitude"],
+                speed_kmh=r["speed_kmh"],
             )
             for r in rows
         ],

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import json
 import math
 import secrets
-from typing import Sequence
+from typing import Optional, Sequence
 
 from app.config import FACE_EMBEDDING_DIM, SFACE_COSINE_THRESHOLD
+
+MAX_PROFILE_IMAGE_BYTES = 256 * 1024  # 256 KB decoded portrait limit
 
 SCRYPT_N = 16384
 SCRYPT_R = 8
@@ -99,3 +103,55 @@ def deserialize_embedding(raw: str) -> list[float]:
     """Parse a JSON-encoded face embedding from SQLite storage."""
     data = json.loads(raw)
     return normalize_embedding(data)
+
+
+def normalize_profile_image(raw: Optional[str]) -> Optional[str]:
+    """Validate and normalize a base64 JPEG/PNG profile photo into a safe data URI."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+
+    declared_mime: Optional[str] = None
+    b64_payload = cleaned
+    if cleaned.startswith("data:"):
+        header, sep, body = cleaned.partition(",")
+        if not sep or ";base64" not in header.lower():
+            raise ValueError("profile_image data URI must use base64 encoding.")
+        declared_mime = header[5:].split(";", 1)[0].strip().lower()
+        if declared_mime not in ("image/jpeg", "image/jpg", "image/png"):
+            raise ValueError("profile_image must be a JPEG or PNG image.")
+        b64_payload = body.strip()
+
+    try:
+        decoded = base64.b64decode(b64_payload, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("profile_image is not valid base64 data.") from exc
+
+    if not decoded:
+        raise ValueError("profile_image must not be empty.")
+    if len(decoded) > MAX_PROFILE_IMAGE_BYTES:
+        raise ValueError(
+            f"profile_image exceeds maximum size of {MAX_PROFILE_IMAGE_BYTES // 1024} KB."
+        )
+
+    if decoded.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif decoded.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    else:
+        raise ValueError("profile_image bytes must be a valid JPEG or PNG image.")
+
+    canonical_b64 = base64.b64encode(decoded).decode("ascii")
+    return f"data:{mime};base64,{canonical_b64}"
+
+
+def decode_profile_image(data_uri: str) -> tuple[bytes, str]:
+    """Decode a stored profile_image data URI into (raw_bytes, media_type)."""
+    normalized = normalize_profile_image(data_uri)
+    if normalized is None:
+        raise ValueError("Empty profile image.")
+    header, _, b64_payload = normalized.partition(",")
+    mime = header[5:].split(";", 1)[0]
+    return base64.b64decode(b64_payload), mime

@@ -5,9 +5,11 @@ source("R/data_utils.R", local = FALSE)
 source("R/api_client.R", local = FALSE)
 source("R/mod_auth.R", local = FALSE)
 source("R/mod_directory.R", local = FALSE)
+source("R/mod_profile.R", local = FALSE)
 source("R/mod_overview.R", local = FALSE)
 source("R/mod_session.R", local = FALSE)
 source("R/mod_analytics.R", local = FALSE)
+source("R/dossier_pdf.R", local = FALSE)
 
 nav_icon_svg <- function(path_d) {
   shiny::tags$svg(
@@ -44,8 +46,13 @@ build_driver_eval_ui <- function() {
       ),
 
       shiny::actionButton(
+        "back_to_profile",
+        "<- Driver Profile",
+        class = "btn-dark btn-sm w-100 dms-btn-upper"
+      ),
+      shiny::actionButton(
         "back_to_directory",
-        "<- Back to Driver Directory",
+        "<- Driver Directory",
         class = "btn-outline-dark btn-sm w-100 dms-btn-upper"
       ),
 
@@ -147,6 +154,7 @@ build_driver_eval_ui <- function() {
         ),
         shiny::div(
           class = "dms-topbar-actions",
+          shiny::downloadButton("download_dossier", "Export Safety Dossier (PDF)", class = "btn-dark btn-sm dms-btn-upper"),
           shiny::span("READ-ONLY // COMPLETED SESSIONS", class = "dms-status-tag")
         )
       ),
@@ -180,8 +188,9 @@ ui <- bslib::page_fluid(
 server <- function(input, output, session) {
   auth_user <- shiny::reactiveVal(NULL)
   selected_driver_id <- shiny::reactiveVal(NULL)
+  driver_view_mode <- shiny::reactiveVal("profile")
 
-  # Render View A (Auth Gate) -> View B (Driver Directory) -> View C (Driver Evaluation)
+  # Render View A (Auth Gate) -> View B (Directory) -> View C1 (Profile) -> View C2 (Analytics)
   output$app_stage <- shiny::renderUI({
     user <- auth_user()
     if (is.null(user)) {
@@ -191,12 +200,16 @@ server <- function(input, output, session) {
     if (is.null(drv_id)) {
       return(mod_directory_ui("directory"))
     }
+    if (identical(driver_view_mode(), "profile")) {
+      return(mod_profile_ui("driver_profile"))
+    }
     build_driver_eval_ui()
   })
 
   sign_out <- function() {
     options(dms.employer_user_id = NULL)
     selected_driver_id(NULL)
+    driver_view_mode("profile")
     auth_user(NULL)
   }
 
@@ -204,6 +217,7 @@ server <- function(input, output, session) {
   mod_auth_server("auth", on_authenticated = function(user) {
     options(dms.employer_user_id = user$id)
     selected_driver_id(NULL)
+    driver_view_mode("profile")
     auth_user(user)
   })
 
@@ -212,13 +226,19 @@ server <- function(input, output, session) {
     "directory",
     auth_user = auth_user,
     on_select_driver = function(drv_id) {
+      driver_view_mode("profile")
       selected_driver_id(as.integer(drv_id))
     },
     on_signout = sign_out
   )
 
   # View C Controls
+  shiny::observeEvent(input$back_to_profile, {
+    driver_view_mode("profile")
+  })
+
   shiny::observeEvent(input$back_to_directory, {
+    driver_view_mode("profile")
     selected_driver_id(NULL)
   })
 
@@ -236,11 +256,14 @@ server <- function(input, output, session) {
     as.character(u$full_name %||% u$email)
   })
 
+  summary_tick <- shiny::reactiveVal(0L)
+
   # Fetch completed summary & completed events for selected driver
   driver_summary_res <- shiny::reactive({
     u <- auth_user()
     drv_id <- selected_driver_id()
     shiny::req(!is.null(u), !is.null(drv_id))
+    summary_tick()
     api_get_driver_summary(drv_id, user_id = u$id)
   })
 
@@ -266,6 +289,7 @@ server <- function(input, output, session) {
   # Persistent Top Driver Profile Header Strip
   output$driver_profile_strip <- shiny::renderUI({
     s_res <- driver_summary_res()
+    u <- auth_user()
     if (!isTRUE(s_res$ok) || is.null(s_res$driver) || nrow(s_res$driver) == 0) {
       return(NULL)
     }
@@ -283,28 +307,113 @@ server <- function(input, output, session) {
       sprintf("ID MATCH: %.1f%% (0 Mismatches)", match_pct)
     }
 
+    emp_ids <- strsplit(as.character(drv$employer_ids_csv %||% ""), ",", fixed = TRUE)[[1]]
+    emp_ids <- emp_ids[nzchar(emp_ids)]
+    is_in_my_fleet <- !is.null(u) && as.character(u$id) %in% emp_ids
+
+    avatar_html <- safe_driver_avatar_html(
+      drv$profile_image,
+      drv$full_name,
+      size_class = "dms-avatar-lg"
+    )
+
+    fleet_btn <- if (is_in_my_fleet) {
+      shiny::actionButton(
+        "release_driver_btn",
+        "Release from My Fleet",
+        class = "btn-outline-danger btn-sm dms-btn-upper"
+      )
+    } else {
+      shiny::actionButton(
+        "claim_driver_btn",
+        "Add to My Fleet",
+        class = "btn-dark btn-sm dms-btn-upper"
+      )
+    }
+
     shiny::div(
       class = "dms-profile-strip",
       shiny::div(
-        class = "dms-profile-primary",
+        class = "d-flex align-items-center gap-3",
+        shiny::HTML(avatar_html),
         shiny::div(
-          class = "dms-profile-name-row",
-          shiny::span(drv$full_name, class = "dms-profile-name"),
-          shiny::span(drv$license_number, class = "dms-license-badge")
-        ),
-        shiny::div(
-          class = "dms-profile-meta",
-          sprintf(
-            "Experience: %d yrs  |  Completed Sessions: %d  |  Total Drive Time: %s",
-            drv$years_experience,
-            drv$completed_sessions,
-            drv$drive_time_fmt
+          class = "dms-profile-primary",
+          shiny::div(
+            class = "dms-profile-name-row",
+            shiny::span(drv$full_name, class = "dms-profile-name"),
+            shiny::span(drv$license_number, class = "dms-license-badge"),
+            shiny::span(drv$employers_label, class = "dms-employer-badge")
+          ),
+          shiny::div(
+            class = "dms-profile-meta",
+            sprintf(
+              "Experience: %d yrs  |  Completed Sessions: %d  |  Total Drive Time: %s",
+              drv$years_experience,
+              drv$completed_sessions,
+              drv$drive_time_fmt
+            )
           )
         )
       ),
-      shiny::div(class = badge_class, badge_text)
+      shiny::div(
+        class = "d-flex align-items-center gap-2 flex-wrap",
+        fleet_btn,
+        shiny::div(class = badge_class, badge_text)
+      )
     )
   })
+
+  claim_selected_driver <- function() {
+    u <- auth_user()
+    drv_id <- selected_driver_id()
+    shiny::req(!is.null(u), !is.null(drv_id))
+    res <- api_claim_driver(drv_id, user_id = u$id)
+    if (isTRUE(res$ok)) {
+      summary_tick(summary_tick() + 1L)
+      shiny::showNotification("Driver added to your company fleet.", type = "message")
+    } else {
+      shiny::showNotification(res$message %||% "Unable to add driver to fleet.", type = "error")
+    }
+  }
+
+  release_selected_driver <- function() {
+    u <- auth_user()
+    drv_id <- selected_driver_id()
+    shiny::req(!is.null(u), !is.null(drv_id))
+    res <- api_release_driver(drv_id, user_id = u$id)
+    if (isTRUE(res$ok)) {
+      summary_tick(summary_tick() + 1L)
+      shiny::showNotification("Driver released from your company fleet.", type = "message")
+    } else {
+      shiny::showNotification(res$message %||% "Unable to release driver.", type = "error")
+    }
+  }
+
+  enter_eval_tab <- function(tab_id) {
+    driver_view_mode("eval")
+    session$onFlushed(function() {
+      bslib::nav_select("main_tabs", selected = tab_id, session = session)
+      session$sendCustomMessage("dms_switch_tab", list(tab = tab_id))
+    }, once = TRUE)
+  }
+
+  mod_profile_server(
+    "driver_profile",
+    auth_user = auth_user,
+    driver_summary_res = driver_summary_res,
+    on_back = function() {
+      driver_view_mode("profile")
+      selected_driver_id(NULL)
+    },
+    on_open_analytics = function() { enter_eval_tab("overview") },
+    on_open_sessions = function() { enter_eval_tab("session") },
+    on_claim = claim_selected_driver,
+    on_release = release_selected_driver,
+    on_signout = sign_out
+  )
+
+  shiny::observeEvent(input$claim_driver_btn, { claim_selected_driver() })
+  shiny::observeEvent(input$release_driver_btn, { release_selected_driver() })
 
   base_driver_events <- shiny::reactive({
     e_res <- driver_events_res()
@@ -314,7 +423,8 @@ server <- function(input, output, session) {
     e_res$data
   })
 
-  shiny::observeEvent(base_driver_events(), {
+  shiny::observeEvent(list(base_driver_events(), driver_view_mode()), {
+    if (!identical(driver_view_mode(), "eval")) return()
     df <- base_driver_events()
     choices <- ordered_session_choices(df)
     sessions <- unname(choices)
@@ -358,14 +468,31 @@ server <- function(input, output, session) {
         return()
       }
       out <- df |>
-        dplyr::select("Session_ID", "Timestamp", "Behavior", "EAR", "Head_Pose", "Confidence", "Duration_Sec", "Alert")
+        dplyr::select("Session_ID", "Timestamp", "Behavior", "EAR", "Head_Pose", "Confidence", "Duration_Sec", "Latitude", "Longitude", "Speed_Kmh", "Alert")
       readr::write_csv(out, file)
+    }
+  )
+
+  output$download_dossier <- shiny::downloadHandler(
+    filename = function() {
+      drv_id <- selected_driver_id() %||% "driver"
+      paste0("dms_safety_dossier_", drv_id, "_", format(Sys.Date(), "%Y%m%d"), ".pdf")
+    },
+    content = function(file) {
+      s_res <- driver_summary_res()
+      drv_row <- if (isTRUE(s_res$ok)) s_res$driver else NULL
+      generate_safety_dossier_pdf(drv_row, s_res, filtered_data(), file)
     }
   )
 
   # Driver Evaluation Tab Servers
   mod_overview_server("overview", filtered_data, driver_summary_res)
-  mod_session_server("session", filtered_data, driver_summary_res)
+  mod_session_server(
+    "session",
+    filtered_data,
+    driver_summary_res,
+    eval_active = shiny::reactive(identical(driver_view_mode(), "eval"))
+  )
   mod_analytics_server(
     "analytics",
     filtered_data,

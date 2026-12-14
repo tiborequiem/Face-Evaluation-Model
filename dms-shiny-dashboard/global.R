@@ -145,22 +145,22 @@ DEFAULT_EAR_THRESHOLD <- 0.20
 
 dms_theme <- bslib::bs_theme(
   version = 5,
-  bg = "#F5F5F2",
-  fg = "#111111",
-  primary = "#111111",
-  secondary = "#52524E",
+  bg = "#F3F5F8",
+  fg = "#0F172A",
+  primary = "#0F172A",
+  secondary = "#475569",
   base_font = bslib::font_google("IBM Plex Sans", local = FALSE),
   code_font = bslib::font_google("IBM Plex Mono", local = FALSE),
-  "border-radius" = "2px",
-  "border-radius-sm" = "2px",
-  "border-radius-lg" = "2px",
-  "border-color" = "#D4D4CE",
+  "border-radius" = "8px",
+  "border-radius-sm" = "6px",
+  "border-radius-lg" = "10px",
+  "border-color" = "#D5DCE6",
   "card-bg" = "#FFFFFF",
-  "card-border-color" = "#D4D4CE",
+  "card-border-color" = "#D5DCE6",
   "navbar-bg" = "#FFFFFF",
   "input-bg" = "#FFFFFF",
-  "input-border-color" = "#D4D4CE",
-  "input-color" = "#111111"
+  "input-border-color" = "#D5DCE6",
+  "input-color" = "#0F172A"
 )
 
 DMS_THEME <- dms_theme

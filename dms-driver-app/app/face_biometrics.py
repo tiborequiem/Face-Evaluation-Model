@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import math
 from pathlib import Path
 from typing import Optional, Sequence
@@ -112,6 +113,44 @@ class FaceBiometrics:
         feature = self.recognizer.feature(aligned)
         flat = [float(x) for x in feature.reshape(-1).tolist()]
         return normalize_embedding(flat), "OK"
+
+    def extract_profile_portrait_b64(
+        self, frame_bgr: np.ndarray, size: int = 240
+    ) -> Optional[str]:
+        """Crop a square head-and-shoulders JPEG portrait data URI for a single detected face."""
+        faces = self.detect_faces(frame_bgr)
+        if len(faces) != 1:
+            return None
+
+        img_h, img_w = frame_bgr.shape[:2]
+        x, y, w, h = [float(v) for v in faces[0][:4]]
+        if w <= 1.0 or h <= 1.0:
+            return None
+
+        cx = x + w * 0.5
+        cy = y + h * 0.46
+        side = max(w, h) * 1.85
+        half = side * 0.5
+
+        x1 = max(0, int(round(cx - half)))
+        y1 = max(0, int(round(cy - half)))
+        x2 = min(img_w, int(round(cx + half)))
+        y2 = min(img_h, int(round(cy + half)))
+        if x2 <= x1 or y2 <= y1:
+            return None
+
+        crop = frame_bgr[y1:y2, x1:x2]
+        interp = (
+            cv2.INTER_AREA
+            if crop.shape[0] > size or crop.shape[1] > size
+            else cv2.INTER_LINEAR
+        )
+        resized = cv2.resize(crop, (size, size), interpolation=interp)
+        ok, buf = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        if not ok:
+            return None
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+        return f"data:image/jpeg;base64,{b64}"
 
     @staticmethod
     def verify_match(

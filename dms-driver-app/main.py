@@ -21,14 +21,21 @@ def _sanitize_qt_plugin_env() -> None:
 
 def main() -> int:
     _sanitize_qt_plugin_env()
+    from PySide6.QtCore import QLocale
     from PySide6.QtWidgets import QApplication
 
-    from app.styles import STARK_LIGHT_QSS
+    QLocale.setDefault(QLocale.c())
+
+    from app.styles import build_palette, build_qss
     from app.ui.main_window import MainWindow
 
     qt_app = QApplication(sys.argv)
+    QLocale.setDefault(QLocale.c())
+    qt_app.setStyle("Fusion")
+    qt_app.setPalette(build_palette("light"))
     qt_app.setApplicationName("DMS Driver Client")
-    qt_app.setStyleSheet(STARK_LIGHT_QSS)
+    qt_app.setDesktopFileName("dms-driver-client")
+    qt_app.setStyleSheet(build_qss("light"))
 
     window = MainWindow()
     window.show()

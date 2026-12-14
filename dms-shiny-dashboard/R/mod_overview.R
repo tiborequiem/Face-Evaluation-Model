@@ -60,7 +60,8 @@ mod_overview_ui <- function(id) {
                 "Per 10 Min (Normalized)" = "normalized"
               ),
               selected = "raw",
-              width = "190px"
+              width = "190px",
+              selectize = FALSE
             )
           )
         ),
@@ -87,7 +88,8 @@ mod_overview_ui <- function(id) {
             label = NULL,
             choices = c("1-min bins" = "1", "2-min bins" = "2", "5-min bins" = "5"),
             selected = "2",
-            width = "140px"
+            width = "140px",
+            selectize = FALSE
           )
         ),
         plotly::plotlyOutput(ns("temporal_heatmap"), height = "320px")
@@ -320,6 +322,8 @@ mod_overview_server <- function(id, filtered_data, driver_summary_res) {
           "Session_ID",
           Date = "Start_Fmt",
           Duration = "Duration_Fmt",
+          `Dist (km)` = "Distance_Km",
+          `Avg km/h` = "Avg_Speed_Kmh",
           "Alert_Count",
           `Risky %` = "Risky_Pct",
           `Mean EAR` = "Mean_EAR",
@@ -338,17 +342,17 @@ mod_overview_server <- function(id, filtered_data, driver_summary_res) {
         DT::formatStyle(
           "Safety Score",
           backgroundColor = DT::styleInterval(c(60, 80), c("#FEF2F2", "#F5F5F2", "#FFFFFF")),
-          color = DT::styleInterval(60, c("#DC2626", "#111111")),
+          color = DT::styleInterval(60, c("#B91C1C", "#111111")),
           fontWeight = "bold"
         ) |>
         DT::formatStyle(
           "Identity Match %",
-          color = DT::styleInterval(95, c("#DC2626", "#15803D")),
+          color = DT::styleInterval(95, c("#B91C1C", "#15803D")),
           fontWeight = "bold"
         ) |>
         DT::formatStyle(
           "Alert_Count",
-          color = DT::styleInterval(0, c("#52524E", "#DC2626")),
+          color = DT::styleInterval(0, c("#52524E", "#B91C1C")),
           fontWeight = "bold"
         )
     })

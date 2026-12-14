@@ -1,4 +1,4 @@
-"""QThread background workers for camera capture, DMS evaluation, 30s ID checks, and event batching."""
+"""QThread background workers for camera capture, DMS evaluation, async API calls, and batching."""
 
 from __future__ import annotations
 
@@ -23,6 +23,110 @@ from app.config import (
 )
 from app.dms_adapter import ExistingDMSEvaluator
 from app.face_biometrics import FaceBiometrics, average_embeddings
+from app.liveness import check_frame_liveness
+
+_RETIRED_THREADS: list[QThread] = []
+_LIVE_THREADS: set[QThread] = set()
+_RETIRED_LOCK = threading.Lock()
+
+
+def track_qthread(worker: QThread) -> None:
+    """Hold a Python reference until QThread.finished so GC never destroys a live QThread."""
+    with _RETIRED_LOCK:
+        _LIVE_THREADS.add(worker)
+
+    def _release() -> None:
+        with _RETIRED_LOCK:
+            _LIVE_THREADS.discard(worker)
+            if worker in _RETIRED_THREADS:
+                _RETIRED_THREADS.remove(worker)
+        try:
+            worker.deleteLater()
+        except Exception:
+            pass
+
+    worker.finished.connect(_release)
+
+
+def wait_for_background_threads(wait_ms: int = 2000) -> None:
+    """Wait briefly for any still-running background workers before app exit."""
+    with _RETIRED_LOCK:
+        pending = list(_LIVE_THREADS | set(_RETIRED_THREADS))
+    deadline = time.monotonic() + max(0.05, wait_ms / 1000.0)
+    for w in pending:
+        remaining = int(max(10, (deadline - time.monotonic()) * 1000))
+        try:
+            if w.isRunning():
+                w.wait(remaining)
+        except Exception:
+            pass
+
+
+def retire_qthread(worker: Optional[QThread], wait_ms: int = 2500) -> None:
+    """Stop & wait on a QThread safely, detaching any slow-exiting thread until finished."""
+    if worker is None:
+        return
+    if hasattr(worker, "stop"):
+        try:
+            worker.stop()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    try:
+        if worker.isRunning():
+            worker.wait(wait_ms)
+    except Exception:
+        pass
+    try:
+        worker.setParent(None)
+    except Exception:
+        pass
+    try:
+        still_running = worker.isRunning()
+    except Exception:
+        still_running = False
+    if still_running:
+        track_qthread(worker)
+        with _RETIRED_LOCK:
+            if worker not in _RETIRED_THREADS:
+                _RETIRED_THREADS.append(worker)
+
+
+def open_camera_with_retry(
+    camera_index: int = 0,
+    width: int = 640,
+    height: int = 480,
+    retries: int = 8,
+    delay_sec: float = 0.14,
+    stop_event: Optional[threading.Event] = None,
+) -> Optional[cv2.VideoCapture]:
+    """Open a webcam device with retry backoff to avoid V4L2/DirectShow release races."""
+    for attempt in range(max(1, retries)):
+        if stop_event is not None and stop_event.is_set():
+            return None
+        cap = cv2.VideoCapture(int(camera_index))
+        if cap is not None and cap.isOpened():
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            return cap
+        if cap is not None:
+            cap.release()
+        if attempt < retries - 1:
+            time.sleep(delay_sec)
+    return None
+
+
+def probe_camera_indices(max_index: int = 3) -> list[int]:
+    """Return camera indices that open cleanly (used on explicit user refresh)."""
+    found: list[int] = []
+    for idx in range(max(1, int(max_index) + 1)):
+        cap = cv2.VideoCapture(idx)
+        try:
+            if cap is not None and cap.isOpened():
+                found.append(idx)
+        finally:
+            if cap is not None:
+                cap.release()
+    return found or [0]
 
 
 def bgr_to_qimage(frame_bgr: np.ndarray) -> QImage:
@@ -33,11 +137,41 @@ def bgr_to_qimage(frame_bgr: np.ndarray) -> QImage:
     return QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
 
 
+class ApiCallWorker(QThread):
+    """Generic background worker executing any blocking API call off the Qt GUI thread."""
+
+    completed = Signal(object)
+
+    def __init__(self, fn: Callable[[], Any], parent: Optional[Any] = None) -> None:
+        super().__init__(parent)
+        self._fn = fn
+        self._cancelled = threading.Event()
+        self._tracked = False
+
+    def start(self, priority: QThread.Priority = QThread.Priority.InheritPriority) -> None:
+        if not self._tracked:
+            self._tracked = True
+            track_qthread(self)
+        super().start(priority)
+
+    def stop(self) -> None:
+        self._cancelled.set()
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+        except Exception as exc:
+            res = {"ok": False, "status": 0, "data": None, "message": str(exc)}
+        if not self._cancelled.is_set():
+            self.completed.emit(res)
+
+
 class EnrollmentScanWorker(QThread):
     """Captures 5 valid single-face SFace embeddings from the webcam and averages them."""
 
     frame_ready = Signal(QImage)
     progress_update = Signal(str, str)  # (status_text, badge_level: ok|warn|alert)
+    profile_image_ready = Signal(str)
     enrollment_complete = Signal(list)
     error_occurred = Signal(str)
 
@@ -59,14 +193,17 @@ class EnrollmentScanWorker(QThread):
         cap = None
         try:
             biometrics = FaceBiometrics(auto_download=True)
-            cap = cv2.VideoCapture(self.camera_index)
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            if not cap.isOpened():
-                self.error_occurred.emit("Unable to access webcam for face enrollment.")
+            cap = open_camera_with_retry(self.camera_index, 640, 480, stop_event=self._stop_event)
+            if self._stop_event.is_set():
+                return
+            if cap is None:
+                self.error_occurred.emit(
+                    f"Unable to access camera {self.camera_index} for face enrollment."
+                )
                 return
 
             captured: list[list[float]] = []
+            portrait_b64: Optional[str] = None
             last_capture_ts = 0.0
 
             while not self._stop_event.is_set():
@@ -75,52 +212,103 @@ class EnrollmentScanWorker(QThread):
                     time.sleep(0.05)
                     continue
 
-                preview = frame.copy()
-                h, w = preview.shape[:2]
-                # Draw subtle alignment guide box
-                gx1, gy1 = int(w * 0.28), int(h * 0.16)
-                gx2, gy2 = int(w * 0.72), int(h * 0.84)
-                cv2.rectangle(preview, (gx1, gy1), (gx2, gy2), (17, 17, 17), 2)
-
                 now = time.monotonic()
                 if (now - last_capture_ts) >= 0.35:
                     last_capture_ts = now
                     emb, status = biometrics.extract_embedding(frame)
                     if status == "OK" and emb is not None:
                         captured.append(emb)
+                        if portrait_b64 is None or len(captured) == (self.required_frames // 2 + 1):
+                            snap = biometrics.extract_profile_portrait_b64(frame)
+                            if snap:
+                                portrait_b64 = snap
                         self.progress_update.emit(
                             f"Captured {len(captured)} / {self.required_frames} frames...",
                             "ok",
                         )
                         if len(captured) >= self.required_frames:
                             averaged = average_embeddings(captured)
-                            self.frame_ready.emit(bgr_to_qimage(preview))
+                            self.frame_ready.emit(bgr_to_qimage(frame))
+                            if portrait_b64:
+                                self.profile_image_ready.emit(portrait_b64)
                             self.enrollment_complete.emit(averaged)
                             return
                     elif status == "NO_FACE":
                         self.progress_update.emit(
-                            "No face detected - look at camera",
+                            "No face detected - look directly at camera",
                             "warn",
                         )
                     elif status == "MULTIPLE_FACES":
                         self.progress_update.emit(
-                            "Multiple faces detected - ensure only the driver is in frame",
+                            "Multiple faces detected - ensure only you are in frame",
                             "alert",
                         )
 
-                self.frame_ready.emit(bgr_to_qimage(preview))
+                self.frame_ready.emit(bgr_to_qimage(frame))
                 time.sleep(0.03)
         except Exception as exc:
-            self.error_occurred.emit(f"Face enrollment error: {exc}")
+            if not self._stop_event.is_set():
+                self.error_occurred.emit(f"Face enrollment error: {exc}")
+        finally:
+            if cap is not None:
+                cap.release()
+
+
+class ProfilePhotoCaptureWorker(QThread):
+    """Streams live preview frames and captures a clean single-face portrait for driver profile."""
+
+    frame_ready = Signal(QImage)
+    portrait_captured = Signal(str)
+    error_occurred = Signal(str)
+
+    def __init__(self, camera_index: int = 0, parent: Optional[Any] = None) -> None:
+        super().__init__(parent)
+        self.camera_index = camera_index
+        self._stop_event = threading.Event()
+        self._capture_requested = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def request_capture(self) -> None:
+        self._capture_requested.set()
+
+    def run(self) -> None:
+        cap = None
+        try:
+            biometrics = FaceBiometrics(auto_download=True)
+            cap = open_camera_with_retry(self.camera_index, 640, 480, stop_event=self._stop_event)
+            if self._stop_event.is_set():
+                return
+            if cap is None:
+                self.error_occurred.emit("Unable to access webcam for profile photo capture.")
+                return
+
+            while not self._stop_event.is_set():
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.04)
+                    continue
+                self.frame_ready.emit(bgr_to_qimage(frame))
+                if self._capture_requested.is_set():
+                    portrait = biometrics.extract_profile_portrait_b64(frame)
+                    if portrait:
+                        self.portrait_captured.emit(portrait)
+                        return
+                time.sleep(0.035)
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self.error_occurred.emit(f"Profile photo capture error: {exc}")
         finally:
             if cap is not None:
                 cap.release()
 
 
 class CheckInCameraWorker(QThread):
-    """Streams live webcam frames on Screen 2 and retains latest frame for check-in."""
+    """Streams live webcam frames on Check-In, tracks face alignment, and retains distinct recent frames."""
 
     frame_ready = Signal(QImage)
+    face_status_changed = Signal(str)  # READY | NO_FACE | MULTIPLE_FACES | WARMING
     error_occurred = Signal(str)
 
     def __init__(self, camera_index: int = 0, parent: Optional[Any] = None) -> None:
@@ -129,6 +317,9 @@ class CheckInCameraWorker(QThread):
         self._stop_event = threading.Event()
         self._frame_lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
+        self._recent_frames: deque[np.ndarray] = deque(maxlen=18)
+        self._last_probe_ts = 0.0
+        self._last_status = "WARMING"
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -137,37 +328,61 @@ class CheckInCameraWorker(QThread):
         with self._frame_lock:
             return None if self._latest_frame is None else self._latest_frame.copy()
 
+    def get_recent_frames(self) -> list[np.ndarray]:
+        with self._frame_lock:
+            return [f.copy() for f in self._recent_frames]
+
     def run(self) -> None:
         cap = None
+        biometrics: Optional[FaceBiometrics] = None
         try:
-            cap = cv2.VideoCapture(self.camera_index)
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            if not cap.isOpened():
-                self.error_occurred.emit("Unable to access webcam for pre-drive check-in.")
+            try:
+                biometrics = FaceBiometrics(auto_download=False)
+            except Exception:
+                biometrics = None
+
+            cap = open_camera_with_retry(self.camera_index, 640, 480, stop_event=self._stop_event)
+            if self._stop_event.is_set():
+                return
+            if cap is None:
+                self.error_occurred.emit(
+                    f"Unable to access camera {self.camera_index} for pre-drive check-in."
+                )
                 return
 
             while not self._stop_event.is_set():
                 ok, frame = cap.read()
                 if not ok or frame is None:
-                    time.sleep(0.05)
+                    time.sleep(0.04)
                     continue
+
                 with self._frame_lock:
                     self._latest_frame = frame.copy()
+                    # Avoid storing duplicate buffer frames from lower-fps webcams
+                    if not self._recent_frames or float(
+                        np.mean(np.abs(frame.astype(np.int16) - self._recent_frames[-1].astype(np.int16)))
+                    ) > 0.05:
+                        self._recent_frames.append(frame.copy())
 
-                preview = frame.copy()
-                h, w = preview.shape[:2]
-                cv2.rectangle(
-                    preview,
-                    (int(w * 0.28), int(h * 0.16)),
-                    (int(w * 0.72), int(h * 0.84)),
-                    (17, 17, 17),
-                    2,
-                )
-                self.frame_ready.emit(bgr_to_qimage(preview))
-                time.sleep(0.035)
+                now = time.monotonic()
+                if biometrics is not None and (now - self._last_probe_ts) >= 0.35:
+                    self._last_probe_ts = now
+                    faces = biometrics.detect_faces(frame)
+                    if len(faces) == 1:
+                        status = "READY"
+                    elif len(faces) == 0:
+                        status = "NO_FACE"
+                    else:
+                        status = "MULTIPLE_FACES"
+                    if status != self._last_status:
+                        self._last_status = status
+                        self.face_status_changed.emit(status)
+
+                self.frame_ready.emit(bgr_to_qimage(frame))
+                time.sleep(0.03)
         except Exception as exc:
-            self.error_occurred.emit(f"Camera error: {exc}")
+            if not self._stop_event.is_set():
+                self.error_occurred.emit(f"Camera error: {exc}")
         finally:
             if cap is not None:
                 cap.release()
@@ -183,30 +398,46 @@ class PreDriveVerifyWorker(QThread):
         api_client: DriverApiClient,
         driver_id: int,
         frame_bgr: Optional[np.ndarray],
+        recent_frames: Optional[list[np.ndarray]] = None,
         parent: Optional[Any] = None,
     ) -> None:
         super().__init__(parent)
         self.api_client = api_client
         self.driver_id = driver_id
         self.frame_bgr = frame_bgr
+        self.recent_frames = recent_frames or ([frame_bgr] if frame_bgr is not None else [])
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
 
     def run(self) -> None:
+        if self._stop_event.is_set():
+            return
         if self.frame_bgr is None:
             self.finished_result.emit(
-                {"ok": False, "message": "No webcam frame captured yet. Wait a moment and retry."}
+                {"ok": False, "status": 0, "message": "No webcam frame captured yet. Wait a moment and retry."}
             )
             return
         try:
             biometrics = FaceBiometrics(auto_download=True)
+            is_live, liveness_msg = check_frame_liveness(self.recent_frames, biometrics)
+            if self._stop_event.is_set():
+                return
+            if not is_live:
+                self.finished_result.emit({"ok": False, "status": 0, "message": liveness_msg})
+                return
             probe, status = biometrics.extract_embedding(self.frame_bgr)
+            if self._stop_event.is_set():
+                return
             if status == "NO_FACE":
                 self.finished_result.emit(
-                    {"ok": False, "message": "No face detected - look directly at the camera."}
+                    {"ok": False, "status": 0, "message": "No face detected - look directly at the camera."}
                 )
                 return
             if status == "MULTIPLE_FACES":
                 self.finished_result.emit(
-                    {"ok": False, "message": "Multiple faces detected - ensure only the driver is in frame."}
+                    {"ok": False, "status": 0, "message": "Multiple faces detected - ensure only the driver is in frame."}
                 )
                 return
             assert probe is not None
@@ -214,14 +445,17 @@ class PreDriveVerifyWorker(QThread):
                 driver_id=self.driver_id,
                 face_embedding=probe,
             )
-            self.finished_result.emit(res)
+            if not self._stop_event.is_set():
+                self.finished_result.emit(res)
         except Exception as exc:
-            self.finished_result.emit({"ok": False, "message": f"Verification error: {exc}"})
+            if not self._stop_event.is_set():
+                self.finished_result.emit({"ok": False, "status": 0, "message": f"Verification error: {exc}"})
 
 
 class DriveCameraWorker(QThread):
     """Runs webcam capture + existing src/ DMS evaluator off the Qt GUI thread."""
 
+    camera_ready = Signal()
     frame_ready = Signal(QImage)
     telemetry_ready = Signal(dict)
     error_occurred = Signal(str)
@@ -237,6 +471,7 @@ class DriveCameraWorker(QThread):
         self._ear_threshold_override: Optional[float] = None
         self._sim_behavior: Optional[str] = None
         self._sim_until: float = 0.0
+        self._recalibrate_requested = False
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -253,6 +488,10 @@ class DriveCameraWorker(QThread):
         with self._state_lock:
             self._ear_threshold_override = None if value is None else float(value)
 
+    def request_recalibrate(self) -> None:
+        with self._state_lock:
+            self._recalibrate_requested = True
+
     def trigger_simulated_behavior(self, behavior: Optional[str], duration_sec: float = 4.0) -> None:
         with self._state_lock:
             self._sim_behavior = behavior
@@ -267,12 +506,16 @@ class DriveCameraWorker(QThread):
         evaluator: Optional[ExistingDMSEvaluator] = None
         try:
             evaluator = ExistingDMSEvaluator(enable_yolo=True)
-            cap = cv2.VideoCapture(self.camera_index)
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            if not cap.isOpened():
-                self.error_occurred.emit("Unable to access webcam for active driving session.")
+            cap = open_camera_with_retry(self.camera_index, 640, 480, stop_event=self._stop_event)
+            if self._stop_event.is_set():
                 return
+            if cap is None:
+                self.error_occurred.emit(
+                    f"Unable to access camera {self.camera_index} for active driving session."
+                )
+                return
+
+            self.camera_ready.emit()
 
             while not self._stop_event.is_set():
                 ok, frame = cap.read()
@@ -289,6 +532,11 @@ class DriveCameraWorker(QThread):
                     sim_beh = self._sim_behavior if now <= self._sim_until else None
                     if sim_beh is None and self._sim_behavior is not None:
                         self._sim_behavior = None
+                    do_recal = self._recalibrate_requested
+                    self._recalibrate_requested = False
+
+                if do_recal:
+                    evaluator.reset(now)
 
                 annotated, telemetry = evaluator.process_frame(
                     frame,
@@ -297,12 +545,15 @@ class DriveCameraWorker(QThread):
                     ear_threshold_override=ear_ovr,
                     simulated_behavior=sim_beh,
                 )
+                if self._stop_event.is_set():
+                    break
                 self.telemetry_ready.emit(telemetry)
                 if show_cam:
                     self.frame_ready.emit(bgr_to_qimage(annotated))
                 time.sleep(0.01)
         except Exception as exc:
-            self.error_occurred.emit(f"DMS evaluator error: {exc}")
+            if not self._stop_event.is_set():
+                self.error_occurred.emit(f"DMS evaluator error: {exc}")
         finally:
             if evaluator is not None:
                 evaluator.close()
@@ -347,9 +598,10 @@ class IdentityCheckWorker(QThread):
         try:
             biometrics = FaceBiometrics(auto_download=True)
         except Exception as exc:
-            self.check_completed.emit(
-                {"ok": False, "status": "ERROR", "message": str(exc)}
-            )
+            if not self._stop_event.is_set():
+                self.check_completed.emit(
+                    {"ok": False, "status": "ERROR", "message": str(exc)}
+                )
             return
 
         remaining = self.interval_sec
@@ -361,7 +613,12 @@ class IdentityCheckWorker(QThread):
             if remaining > 0:
                 continue
 
-            # Perform periodic identity check with NO_FACE grace retries
+            # Wait briefly if camera has not produced a first frame yet
+            first_frame = self.get_frame_fn()
+            if first_frame is None:
+                remaining = 5
+                continue
+
             probe: Optional[list[float]] = None
             status = "NO_FACE"
             for attempt in range(IDENTITY_RETRY_MAX + 1):
@@ -376,6 +633,9 @@ class IdentityCheckWorker(QThread):
                     if not self._sleep_interruptible(IDENTITY_RETRY_INTERVAL_SEC):
                         return
 
+            if self._stop_event.is_set():
+                return
+
             if status == "OK" and probe is not None:
                 res = self.api_client.post_identity_check(
                     self.session_id, face_embedding=probe, face_detected=True
@@ -384,6 +644,9 @@ class IdentityCheckWorker(QThread):
                 res = self.api_client.post_identity_check(
                     self.session_id, face_embedding=None, face_detected=False
                 )
+
+            if self._stop_event.is_set():
+                return
 
             if res.get("ok") and res.get("data"):
                 data = res["data"]
@@ -422,19 +685,21 @@ class TelemetryBatchWorker(QThread):
         api_client: DriverApiClient,
         session_id: str,
         flush_interval_sec: float = BATCH_FLUSH_INTERVAL_SEC,
+        gps_provider: Optional[Any] = None,
         parent: Optional[Any] = None,
     ) -> None:
         super().__init__(parent)
         self.api_client = api_client
         self.session_id = session_id
         self.flush_interval_sec = flush_interval_sec
+        self.gps_provider = gps_provider
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._queue: deque[dict[str, Any]] = deque()
         self.total_uploaded = 0
 
     def enqueue(self, telemetry: dict[str, Any], duration_sec: float = 1.0) -> None:
-        event = {
+        event: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "behavior": str(telemetry.get("Behavior", "Normal")),
             "ear": telemetry.get("EAR"),
@@ -443,6 +708,12 @@ class TelemetryBatchWorker(QThread):
             "alert": bool(telemetry.get("alert_bool", False)),
             "duration_sec": float(duration_sec),
         }
+        if self.gps_provider is not None:
+            fix, _ = self.gps_provider.get_snapshot()
+            if fix is not None:
+                event["latitude"] = fix.latitude
+                event["longitude"] = fix.longitude
+                event["speed_kmh"] = fix.speed_kmh
         with self._lock:
             self._queue.append(event)
 
@@ -460,15 +731,16 @@ class TelemetryBatchWorker(QThread):
         res = self.api_client.post_events(self.session_id, batch)
         if res.get("ok"):
             self.total_uploaded += len(batch)
-            self.flush_status.emit(self.total_uploaded, "")
+            if not self._stop_event.is_set():
+                self.flush_status.emit(self.total_uploaded, "")
         else:
-            # Re-queue failed batch at front for retry
             with self._lock:
                 for item in reversed(batch):
                     self._queue.appendleft(item)
-            self.flush_status.emit(
-                self.total_uploaded, str(res.get("message", "Upload retry pending"))
-            )
+            if not self._stop_event.is_set():
+                self.flush_status.emit(
+                    self.total_uploaded, str(res.get("message", "Upload retry pending"))
+                )
 
     def flush_all(self) -> None:
         while True:
@@ -479,7 +751,6 @@ class TelemetryBatchWorker(QThread):
             prev = self.total_uploaded
             self._flush_once()
             if self.total_uploaded == prev:
-                # Backend unreachable; avoid infinite hang on shutdown
                 break
 
     def run(self) -> None:

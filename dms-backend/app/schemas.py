@@ -7,7 +7,7 @@ from pydantic import BaseModel, EmailStr, Field, field_validator, model_validato
 
 from app.config import FACE_EMBEDDING_DIM
 from app.scoring import normalize_behavior, parse_timestamp
-from app.security import normalize_embedding
+from app.security import normalize_embedding, normalize_profile_image
 
 
 def _validate_embedding_list(value: list[float]) -> list[float]:
@@ -21,12 +21,30 @@ def _validate_embedding_list(value: list[float]) -> list[float]:
 # ---------------------------------------------------------------------------
 
 
+class EmployerSummary(BaseModel):
+    id: int
+    full_name: str
+    company_name: Optional[str] = None
+    email: EmailStr
+    is_primary: bool = False
+
+
+class EmployerPublic(BaseModel):
+    id: int
+    full_name: str
+    company_name: Optional[str] = None
+    email: EmailStr
+    driver_count: int = 0
+
+
 class DriverSignupRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=6, max_length=128)
     full_name: str = Field(min_length=1, max_length=120)
     license_number: Optional[str] = Field(default=None, max_length=64)
     years_experience: int = Field(default=0, ge=0, le=70)
+    employer_id: Optional[int] = Field(default=None, ge=1)
+    profile_image: Optional[str] = Field(default=None, max_length=400_000)
     face_embedding: list[float] = Field(
         min_length=FACE_EMBEDDING_DIM, max_length=FACE_EMBEDDING_DIM
     )
@@ -43,6 +61,38 @@ class DriverSignupRequest(BaseModel):
     @classmethod
     def validate_face_embedding(cls, v: list[float]) -> list[float]:
         return _validate_embedding_list(v)
+
+    @field_validator("profile_image")
+    @classmethod
+    def validate_profile_image(cls, v: Optional[str]) -> Optional[str]:
+        return normalize_profile_image(v)
+
+
+class DriverProfileUpdateRequest(BaseModel):
+    full_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    license_number: Optional[str] = Field(default=None, max_length=64)
+    years_experience: Optional[int] = Field(default=None, ge=0, le=70)
+    profile_image: Optional[str] = Field(default=None, max_length=400_000)
+
+    @field_validator("full_name")
+    @classmethod
+    def strip_optional_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("full_name must not be blank.")
+        return cleaned
+
+    @field_validator("profile_image")
+    @classmethod
+    def validate_profile_image(cls, v: Optional[str]) -> Optional[str]:
+        return normalize_profile_image(v)
+
+
+class DriverEmployerLinkRequest(BaseModel):
+    employer_id: int = Field(ge=1)
+    make_primary: bool = True
 
 
 class EmployerSignupRequest(BaseModel):
@@ -74,6 +124,11 @@ class UserPublic(BaseModel):
     license_number: Optional[str] = None
     years_experience: int = 0
     has_face_enrolled: bool
+    employer_id: Optional[int] = None
+    employer_name: Optional[str] = None
+    employers: list[EmployerSummary] = []
+    has_profile_image: bool = False
+    profile_image: Optional[str] = None
     created_at: str
 
 
@@ -141,6 +196,9 @@ class TelemetryEventIn(BaseModel):
     confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     alert: bool = False
     duration_sec: float = Field(default=1.0, gt=0.0, le=300.0)
+    latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    speed_kmh: Optional[float] = Field(default=None, ge=0.0, le=300.0)
 
     @field_validator("behavior")
     @classmethod
@@ -228,6 +286,9 @@ class SessionSummaryOut(BaseModel):
     initial_cosine_score: Optional[float] = None
     total_events: int
     duration_sec: float
+    distance_km: float = 0.0
+    avg_speed_kmh: Optional[float] = None
+    max_speed_kmh: Optional[float] = None
     safety_score: Optional[float] = None
     grade: Optional[str] = None
     risk_tier: Optional[str] = None
@@ -251,8 +312,14 @@ class DriverDirectoryItem(BaseModel):
     license_number: Optional[str] = None
     years_experience: int
     has_face_enrolled: bool
+    employer_id: Optional[int] = None
+    employer_name: Optional[str] = None
+    employers: list[EmployerSummary] = []
+    has_profile_image: bool = False
+    profile_image: Optional[str] = None
     completed_sessions: int
     total_drive_duration_sec: float
+    total_distance_km: float = 0.0
     total_completed_events: int
     safety_score: Optional[float] = None
     grade: Optional[str] = None
@@ -300,6 +367,9 @@ class TelemetryEventOut(BaseModel):
     confidence: Optional[float] = None
     alert: bool
     duration_sec: float
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    speed_kmh: Optional[float] = None
 
 
 class CompletedEventsResponse(BaseModel):

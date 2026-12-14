@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+import math
 from typing import Any, Mapping, Optional, Sequence
 
 from app.config import (
@@ -274,4 +275,58 @@ def compute_identity_metrics(checks: Sequence[Mapping[str, Any]]) -> dict[str, A
         "failed_checks": failed,
         "identity_match_pct": match_pct,
         "mean_cosine_similarity": mean_cos,
+    }
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Compute great-circle distance in kilometers between two WGS84 coordinates."""
+    r = 6371.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def compute_gps_metrics(events: Sequence[Mapping[str, Any]]) -> dict[str, Optional[float]]:
+    """Compute total route distance (km), average speed, and max speed from telemetry events."""
+    coords: list[tuple[float, float]] = []
+    speeds: list[float] = []
+    total_dur_sec = 0.0
+
+    for ev in events:
+        dur = float(_row_get(ev, "duration_sec", 0.0) or 0.0)
+        if dur > 0:
+            total_dur_sec += dur
+        lat = _row_get(ev, "latitude")
+        lon = _row_get(ev, "longitude")
+        if lat is not None and lon is not None:
+            coords.append((float(lat), float(lon)))
+        spd = _row_get(ev, "speed_kmh")
+        if spd is not None:
+            speeds.append(max(0.0, float(spd)))
+
+    distance_km = 0.0
+    for i in range(1, len(coords)):
+        step = haversine_km(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1])
+        # Ignore unreasonable single-step teleports (> 5 km in one event)
+        if step <= 5.0:
+            distance_km += step
+    distance_km = round(distance_km, 3)
+
+    if speeds:
+        avg_speed = round(sum(speeds) / len(speeds), 1)
+        max_speed = round(max(speeds), 1)
+    elif distance_km > 0.0 and total_dur_sec > 0.0:
+        avg_speed = round(distance_km / (total_dur_sec / 3600.0), 1)
+        max_speed = avg_speed
+    else:
+        avg_speed = None
+        max_speed = None
+
+    return {
+        "distance_km": distance_km,
+        "avg_speed_kmh": avg_speed,
+        "max_speed_kmh": max_speed,
     }
