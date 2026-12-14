@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FleetGuard DMS &mdash; Animated Cockpit &amp; Fleet Mission Control</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=Outfit:wght@600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Ambient 60fps Telemetry Radar Canvas Backdrop -->
+  <canvas id="ambientCanvas" class="ambient-canvas" aria-hidden="true"></canvas>
+
+  <!-- Toast Stack -->
+  <div id="toastRegion" class="toast-region" aria-live="polite"></div>
+
+  <!-- =================================================================== -->
+  <!-- AUTH VIEW                                                            -->
+  <!-- =================================================================== -->
+  <section id="authView" class="auth-shell">
+    <div class="auth-card spotlight-card">
+      <div class="auth-brand-row">
+        <div class="brand-emblem" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="14" cy="14" r="10"></circle>
+            <path d="M14 4v4M14 20v4M4 14h4M20 14h4"></path>
+            <circle cx="14" cy="14" r="3.5"></circle>
+          </svg>
+        </div>
+        <div>
+          <p class="eyebrow">DRIVER MONITORING &amp; CABIN BIOMETRICS</p>
+          <h1 class="auth-title">FleetGuard Mission Control</h1>
+        </div>
+      </div>
+
+      <p class="auth-subtitle">
+        Real-time animated cockpit analytics, 60fps cardiac ECG telemetry, biometric SFace liveness audits, and GPS violation playback.
+      </p>
+
+      <div class="auth-mode-tabs" role="tablist" aria-label="Portal mode">
+        <button type="button" id="tabLoginBtn" class="seg-btn active" data-auth-tab="login">Sign In</button>
+        <button type="button" id="tabSignupBtn" class="seg-btn" data-auth-tab="signup">Create Employer Account</button>
+      </div>
+
+      <form id="loginForm" class="auth-form">
+        <div class="field-group">
+          <label for="loginEmail">Work or Driver Email</label>
+          <input id="loginEmail" type="email" autocomplete="email" placeholder="hr@fleetguard.io" required />
+        </div>
+        <div class="field-group">
+          <label for="loginPassword">Password</label>
+          <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Enter password" required />
+        </div>
+        <button type="submit" class="btn btn-primary btn-full">Launch Mission Control</button>
+      </form>
+
+      <form id="signupForm" class="auth-form hidden">
+        <div class="field-row">
+          <div class="field-group">
+            <label for="signupName">Full Name</label>
+            <input id="signupName" type="text" placeholder="Jordan Brooks" required />
+          </div>
+          <div class="field-group">
+            <label for="signupCompany">Fleet / Company</label>
+            <input id="signupCompany" type="text" placeholder="Apex Freight" required />
+          </div>
+        </div>
+        <div class="field-group">
+          <label for="signupEmail">Work Email</label>
+          <input id="signupEmail" type="email" placeholder="ops@apexfreight.io" required />
+        </div>
+        <div class="field-group">
+          <label for="signupPassword">Password (min 8 chars)</label>
+          <input id="signupPassword" type="password" minlength="8" placeholder="Create strong password" required />
+        </div>
+        <button type="submit" class="btn btn-primary btn-full">Create Employer Workspace</button>
+      </form>
+
+      <div class="demo-bar">
+        <span class="demo-label">Instant Demo Access</span>
+        <div class="demo-actions">
+          <button type="button" id="demoEmployerBtn" class="btn btn-ghost">Employer Demo (hr@fleetguard.io)</button>
+          <button type="button" id="demoDriverBtn" class="btn btn-ghost">Driver Demo (Marcus Vance)</button>
+        </div>
+      </div>
+
+      <p id="authError" class="form-error hidden" role="alert"></p>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PORTAL SHELL (EMPLOYER + DRIVER)                                    -->
+  <!-- =================================================================== -->
+  <div id="portalShell" class="portal-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-emblem small" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <circle cx="14" cy="14" r="10"></circle>
+            <path d="M9 14h2.5l1.5-4 2.5 8 1.5-4H19"></path>
+          </svg>
+        </div>
+        <div>
+          <span class="topbar-title">FleetGuard Mission Control</span>
+          <span id="roleChip" class="role-chip">EMPLOYER OPS</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="liveBeacon" class="live-beacon">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 1.5 13.5 3.8v3.7c0 3.4-2.3 5.7-5.5 7-3.2-1.3-5.5-3.6-5.5-7V3.8L8 1.5z"></path>
+            <path d="m5.5 8.1 1.7 1.7 3.3-3.4"></path>
+          </svg>
+          <span>TELEMETRY SYNCED</span>
+        </div>
+        <button type="button" id="refreshBtn" class="btn btn-ghost" title="Refresh telemetry">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+            <polyline points="21 3 21 9 15 9"></polyline>
+          </svg>
+          <span>Refresh</span>
+        </button>
+        <button type="button" id="themeToggleBtn" class="btn btn-ghost">Daylight Mode</button>
+        <div class="user-badge">
+          <span id="userDisplayName" class="user-name">User</span>
+          <span id="userSubMeta" class="user-meta">Workspace</span>
+        </div>
+        <button type="button" id="logoutBtn" class="btn btn-danger-soft">Sign Out</button>
+      </div>
+    </header>
+
+    <!-- EMPLOYER VIEW -->
+    <main id="employerView" class="workspace hidden">
+      <!-- KPI Row -->
+      <section class="kpi-grid stagger-root" aria-label="Fleet overview metrics">
+        <article class="kpi-card spotlight-card stagger-item">
+          <div class="kpi-top">
+            <span class="kpi-label">VERIFIED DRIVERS</span>
+            <span class="kpi-tag">DIRECTORY</span>
+          </div>
+          <div class="kpi-bottom">
+            <strong id="kpiDrivers" class="kpi-num">0</strong>
+            <div id="sparkDrivers" class="kpi-spark"></div>
+          </div>
+        </article>
+
+        <article class="kpi-card spotlight-card stagger-item">
+          <div class="kpi-top">
+            <span class="kpi-label">AVG FLEET SAFETY</span>
+            <span class="kpi-tag ok">SCORED</span>
+          </div>
+          <div class="kpi-bottom">
+            <strong id="kpiAvgScore" class="kpi-num">0.0</strong>
+            <div id="sparkSafety" class="kpi-spark"></div>
+          </div>
+        </article>
+
+        <article class="kpi-card spotlight-card stagger-item">
+          <div class="kpi-top">
+            <span class="kpi-label">BIOMETRIC ID MATCH</span>
+            <span class="kpi-tag">SFACE 128D</span>
+          </div>
+          <div class="kpi-bottom">
+            <strong id="kpiAvgId" class="kpi-num">0.0%</strong>
+            <div id="sparkId" class="kpi-spark"></div>
+          </div>
+        </article>
+
+        <article class="kpi-card spotlight-card stagger-item">
+          <div class="kpi-top">
+            <span class="kpi-label">MEDICAL FIT / HOLDS</span>
+            <span class="kpi-tag warn">CABIN VITALS</span>
+          </div>
+          <div class="kpi-bottom">
+            <strong id="kpiMedFit" class="kpi-num">0 / 0</strong>
+            <div id="sparkMed" class="kpi-spark"></div>
+          </div>
+        </article>
+      </section>
+
+      <!-- Filter Bar + Morphing Radar + Selected Driver Quick Telemetry -->
+      <section class="hero-split">
+        <article class="panel spotlight-card radar-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">6-AXIS BEHAVIORAL &amp; BIOMETRIC PROFILE</p>
+              <h2 id="radarDriverName" class="panel-title">Fleet Comparison Radar</h2>
+            </div>
+            <div class="radar-legend">
+              <span class="legend-item"><i class="dot primary"></i>Selected Driver</span>
+              <span class="legend-item"><i class="dot ghost"></i>Fleet Mean</span>
+            </div>
+          </div>
+          <div class="radar-stage">
+            <canvas id="radarCanvas" width="440" height="330" aria-label="Driver safety radar chart"></canvas>
+            <div id="radarReadout" class="radar-metrics-col"></div>
+          </div>
+        </article>
+
+        <article class="panel spotlight-card spotlight-telemetry">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">REAL-TIME CARDIAC &amp; CLEARANCE STREAM</p>
+              <h2 id="focusDriverTitle" class="panel-title">Select a driver to preview vitals</h2>
+            </div>
+            <button type="button" id="openDrawerBtn" class="btn btn-primary" disabled>Inspect Full Replay</button>
+          </div>
+
+          <div class="focus-rings-row">
+            <div class="ring-box">
+              <div id="focusSafetyRing" class="svg-ring-host"></div>
+              <span class="ring-caption">Safety Score</span>
+            </div>
+            <div class="ring-box">
+              <div id="focusIdRing" class="svg-ring-host"></div>
+              <span class="ring-caption">ID Match Rate</span>
+            </div>
+            <div class="vitals-mini-grid">
+              <div class="vital-chip">
+                <span class="vital-k">BLOOD PRESSURE</span>
+                <strong id="focusBpVal" class="vital-v">--/--</strong>
+              </div>
+              <div class="vital-chip">
+                <span class="vital-k">GLUCOSE (CGM)</span>
+                <strong id="focusGluVal" class="vital-v">-- mg/dL</strong>
+              </div>
+              <div class="vital-chip">
+                <span class="vital-k">MEDICAL TIER</span>
+                <strong id="focusMedBadge" class="vital-v">--</strong>
+              </div>
+              <div class="vital-chip">
+                <span class="vital-k">TOTAL DISTANCE</span>
+                <strong id="focusDistVal" class="vital-v">0.0 km</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="ecg-host-wrap">
+            <div class="ecg-meta-row">
+              <span>CONTINUOUS CABIN ECG WAVEFORM (SYNTHESIZED FROM RESTING / SHIFT CHECK)</span>
+              <strong id="focusBpmVal" class="mono-val">72 BPM</strong>
+            </div>
+            <canvas id="employerEcgCanvas" width="560" height="104" aria-label="Animated cardiac ECG trace"></canvas>
+          </div>
+        </article>
+      </section>
+
+      <!-- Directory Controls + Table -->
+      <section class="panel directory-panel">
+        <div class="directory-toolbar">
+          <div class="toolbar-left">
+            <div class="scope-pills" role="group" aria-label="Fleet scope filter">
+              <button type="button" class="scope-btn active" data-scope="my_and_open">My Fleet &amp; Open Pool</button>
+              <button type="button" class="scope-btn" data-scope="my_fleet">My Fleet Only</button>
+              <button type="button" class="scope-btn" data-scope="open_pool">Open Pool</button>
+              <button type="button" class="scope-btn" data-scope="all">All Verified</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <input id="searchDriverInput" class="search-input" type="search" placeholder="Search name, email, or CDL..." />
+            <select id="minScoreFilter" class="filter-select" aria-label="Minimum safety score">
+              <option value="0">Score: All</option>
+              <option value="90">Score 90+</option>
+              <option value="80">Score 80+</option>
+              <option value="70">Score 70+</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="fleet-table">
+            <thead>
+              <tr>
+                <th>Driver</th>
+                <th>Safety Score</th>
+                <th>ID Match</th>
+                <th>Medical Vitals</th>
+                <th>Distance / Trips</th>
+                <th>Top Violation</th>
+                <th>Fleet Actions</th>
+              </tr>
+            </thead>
+            <tbody id="fleetTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- DRIVER SELF-SERVICE COCKPIT VIEW -->
+    <main id="driverView" class="workspace hidden">
+      <section class="driver-hero-grid">
+        <article class="panel spotlight-card driver-score-card">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">PERSONAL SAFETY &amp; LIVENESS RECORD</p>
+              <h2 id="drvHeroName" class="panel-title">Driver Cockpit Summary</h2>
+            </div>
+            <span id="drvMedStatusPill" class="status-pill ok">FIT</span>
+          </div>
+          <div class="focus-rings-row">
+            <div class="ring-box">
+              <div id="drvSafetyRing" class="svg-ring-host"></div>
+              <span class="ring-caption">Overall Safety</span>
+            </div>
+            <div class="ring-box">
+              <div id="drvIdRing" class="svg-ring-host"></div>
+              <span class="ring-caption">Face Liveness</span>
+            </div>
+            <div class="vitals-mini-grid">
+              <div class="vital-chip">
+                <span class="vital-k">COMPLETED DRIVES</span>
+                <strong id="drvTripCount" class="vital-v">0</strong>
+              </div>
+              <div class="vital-chip">
+                <span class="vital-k">TOTAL DISTANCE</span>
+                <strong id="drvTotalKm" class="vital-v">0.0 km</strong>
+              </div>
+              <div class="vital-chip">
+                <span class="vital-k">LATEST BP</span>
+                <strong id="drvLatestBp" class="vital-v">--/--</strong>
+              </div>
+              <div class="vital-chip">
+                <span class="vital-k">CGM GLUCOSE</span>
+                <strong id="drvLatestGlu" class="vital-v">-- mg/dL</strong>
+              </div>
+            </div>
+          </div>
+          <div class="ecg-host-wrap">
+            <div class="ecg-meta-row">
+              <span>LIVE CABIN BIOMETRIC MONITOR</span>
+              <strong id="drvBpmVal" class="mono-val">72 BPM</strong>
+            </div>
+            <canvas id="driverEcgCanvas" width="560" height="104"></canvas>
+          </div>
+        </article>
+
+        <article class="panel spotlight-card">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">ANIMATED GPS ROUTE &amp; VIOLATION PLAYBACK</p>
+              <h2 class="panel-title">Trip Telemetry Replayer</h2>
+            </div>
+            <div class="replay-controls">
+              <button type="button" id="drvPlayBtn" class="btn btn-primary">Play</button>
+              <button type="button" id="drvSpeedBtn" class="btn btn-ghost">2x</button>
+            </div>
+          </div>
+          <canvas id="drvRouteCanvas" width="560" height="255" class="route-canvas"></canvas>
+          <div class="scrubber-row">
+            <input id="drvRouteScrubber" type="range" min="0" max="100" value="0" aria-label="Route timeline scrubber" />
+            <span id="drvReplayTelemetry" class="mono-val">0.0 km/h &middot; Normal</span>
+          </div>
+        </article>
+      </section>
+
+      <section class="driver-bottom-grid">
+        <article class="panel spotlight-card">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">COMPUTER VISION EYE-OPENNESS &amp; BEHAVIOR</p>
+              <h2 class="panel-title">EAR Trace &amp; Alert Timeline</h2>
+            </div>
+          </div>
+          <canvas id="drvEarCanvas" width="560" height="190" class="ear-canvas"></canvas>
+        </article>
+
+        <article class="panel spotlight-card">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">SESSION ARCHIVE</p>
+              <h2 class="panel-title">Your Recent Trips</h2>
+            </div>
+          </div>
+          <div class="table-wrap compact">
+            <table class="fleet-table">
+              <thead>
+                <tr>
+                  <th>Session</th>
+                  <th>Score</th>
+                  <th>Distance</th>
+                  <th>ID Match</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="drvSessionsBody"></tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <!-- =================================================================== -->
+  <!-- EMPLOYER INSPECTION DRAWER (ANIMATED SLIDE-IN)                       -->
+  <!-- =================================================================== -->
+  <aside id="inspectDrawer" class="drawer hidden" aria-hidden="true" aria-label="Driver deep telemetry inspection">
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+    <div class="drawer-sheet" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+      <div class="drawer-header">
+        <div>
+          <p class="eyebrow">DEEP FORENSIC TELEMETRY AUDIT</p>
+          <h2 id="drawerTitle" class="drawer-title">Driver Inspection</h2>
+          <p id="drawerSubtitle" class="drawer-subtitle">--</p>
+        </div>
+        <div class="drawer-header-actions">
+          <button type="button" id="drawerClaimBtn" class="btn btn-primary">Claim to Fleet</button>
+          <button type="button" id="closeDrawerBtn" class="btn btn-ghost">Close</button>
+        </div>
+      </div>
+
+      <div class="drawer-body">
+        <div class="drawer-grid-top">
+          <div class="drawer-card">
+            <div class="drawer-card-head">
+              <h3>Animated GPS Route &amp; Incident Playback</h3>
+              <div class="replay-controls">
+                <select id="drawerSessionSelect" class="filter-select" aria-label="Filter telemetry session"></select>
+                <button type="button" id="drawerPlayBtn" class="btn btn-primary">Play</button>
+                <button type="button" id="drawerSpeedBtn" class="btn btn-ghost">2x</button>
+              </div>
+            </div>
+            <canvas id="drawerRouteCanvas" width="580" height="260" class="route-canvas"></canvas>
+            <div class="scrubber-row">
+              <input id="drawerRouteScrubber" type="range" min="0" max="100" value="0" aria-label="Inspection route timeline" />
+              <span id="drawerReplayTelemetry" class="mono-val">Ready</span>
+            </div>
+          </div>
+
+          <div class="drawer-card">
+            <div class="drawer-card-head">
+              <h3>Eye Aspect Ratio (EAR) &amp; Violation Pulses</h3>
+              <span id="drawerEventCount" class="mono-val">0 events</span>
+            </div>
+            <canvas id="drawerEarCanvas" width="580" height="220" class="ear-canvas"></canvas>
+            <div id="drawerBehaviorBreakdown" class="behavior-pills"></div>
+          </div>
+        </div>
+
+        <div class="drawer-grid-bottom">
+          <div class="drawer-card">
+            <div class="drawer-card-head">
+              <h3>Cabin Vitals &amp; Pre-Shift Medical Clearance</h3>
+              <span id="drawerMedStatus" class="status-pill ok">FIT</span>
+            </div>
+            <div id="drawerMedicalHistory" class="med-timeline"></div>
+          </div>
+
+          <div class="drawer-card">
+            <div class="drawer-card-head">
+              <h3>Biometric Liveness &amp; Score Deductions</h3>
+            </div>
+            <div id="drawerDeductionsList" class="deductions-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <script src="charts.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

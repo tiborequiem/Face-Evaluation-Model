@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from app.config import SFACE_COSINE_THRESHOLD, get_cors_origins
 from app.database import get_connection, init_db
@@ -45,6 +47,7 @@ def create_app() -> FastAPI:
             "version": "1.0.0",
             "docs": "/docs",
             "health": "/health",
+            "portal": "/portal",
             "endpoints": {
                 "auth": "/api/auth",
                 "sessions": "/api/sessions",
@@ -69,6 +72,11 @@ def create_app() -> FastAPI:
     app.include_router(auth.router, prefix="/api")
     app.include_router(sessions.router, prefix="/api")
     app.include_router(employer.router, prefix="/api")
+
+    portal_dir = Path(__file__).resolve().parent.parent.parent / "dms-web-dashboard"
+    if portal_dir.is_dir():
+        app.mount("/portal", StaticFiles(directory=str(portal_dir), html=True), name="portal")
+
     return app
 
 

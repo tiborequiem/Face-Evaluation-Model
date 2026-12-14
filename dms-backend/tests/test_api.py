@@ -989,3 +989,56 @@ def test_medical_profile_pre_shift_clearance_and_privacy_boundary(client: TestCl
     ).json()
     row = next(d for d in dir_rows if d["driver_id"] == drv["id"])
     assert row["medical_status"] == "EXPIRED"
+
+
+def test_web_portal_served_and_driver_own_events(client: TestClient) -> None:
+    root_res = client.get("/")
+    assert root_res.status_code == 200
+    assert root_res.json().get("portal") == "/portal"
+
+    portal_res = client.get("/portal/")
+    assert portal_res.status_code == 200
+    assert "FleetGuard Mission Control" in portal_res.text
+
+    emb = _make_unit_vector(61)
+    drv = client.post(
+        "/api/auth/driver/signup",
+        json={
+            "email": "portal.drv@example.com",
+            "password": "Password123!",
+            "full_name": "Portal Driver",
+            "face_embedding": emb,
+        },
+    ).json()
+    sess = client.post(
+        "/api/sessions/start",
+        json={"driver_id": drv["id"], "face_embedding": emb},
+    ).json()
+    sid = sess["session_id"]
+
+    client.post(
+        f"/api/sessions/{sid}/events",
+        json={
+            "events": [
+                {
+                    "behavior": "Normal",
+                    "ear": 0.30,
+                    "head_pose": "Forward",
+                    "confidence": 0.98,
+                    "alert": False,
+                    "duration_sec": 1.0,
+                    "latitude": 37.7749,
+                    "longitude": -122.4194,
+                    "speed_kmh": 62.5,
+                }
+            ]
+        },
+    )
+    client.post(f"/api/sessions/{sid}/end", json={})
+
+    ev_res = client.get(f"/api/sessions/driver/{drv['id']}/events")
+    assert ev_res.status_code == 200
+    body = ev_res.json()
+    assert body["total"] == 1
+    assert body["items"][0]["behavior"] == "Normal"
+    assert body["items"][0]["speed_kmh"] == pytest.approx(62.5)

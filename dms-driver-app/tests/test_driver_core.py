@@ -665,8 +665,23 @@ def test_pyside6_mainwindow_clean_launch_and_close(monkeypatch: pytest.MonkeyPat
     win.drive_view.set_sensor_mode("hold_hypo")
     assert win.drive_view._sensor_critical is True
     assert "mg/dL" in win.drive_view.drive_glu_val.text()
+    assert win.drive_view.ecg_waveform._level == "critical"
+    assert win.drive_view.aura_overlay._alert_level == "critical"
+
     win.drive_view.set_sensor_mode("normal")
     assert win.drive_view._sensor_critical is False
+    win.drive_view.speed_dial.set_speed(68.5)
+    win.drive_view.speed_dial._tick()
+    assert win.drive_view.speed_dial._display_speed > 0.0
+    win.drive_view.ecg_waveform._tick()
+    win.drive_view.aura_overlay.set_calibration(True, 0.55)
+    win.drive_view.aura_overlay._tick()
+    assert not win.drive_view.grab().isNull()
+
+    win.drive_view.stop_workers()
+    assert not win.drive_view.ecg_waveform._timer.isActive()
+    assert not win.drive_view.speed_dial._timer.isActive()
+    assert not win.drive_view.aura_overlay._timer.isActive()
 
     rcp = PostDriveReceiptDialog({"session_id": "sess_ui_1", "safety_score": 92.0, "grade": "A"}, parent=win)
     rcp.close()

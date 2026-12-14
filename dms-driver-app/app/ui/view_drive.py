@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import QLocale, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QLocale, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -28,7 +28,14 @@ from app.config import DEFAULT_EAR_THRESHOLD, IDENTITY_CHECK_INTERVAL_SEC, VIOLA
 from app.gps import GPSProvider
 from app.sensors import CabinMedicalSensorProvider
 from app.styles import get_theme_tokens
-from app.ui.animations import EarWaveformWidget, HeadPoseCompassWidget, VoiceWaveWidget
+from app.ui.animations import (
+    CockpitAlertAuraOverlay,
+    EarWaveformWidget,
+    EcgPulseWaveformWidget,
+    HeadPoseCompassWidget,
+    SpeedometerArcGaugeWidget,
+    VoiceWaveWidget,
+)
 from app.ui.dialog_receipt import PostDriveReceiptDialog
 from app.ui.icons import make_icon, render_svg_pixmap
 from app.workers import (
@@ -203,6 +210,9 @@ class DriveView(QWidget):
         self.cam_preview.setMinimumSize(460, 340)
         self.cam_preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.cam_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.aura_overlay = CockpitAlertAuraOverlay(self.cam_preview)
+        self.aura_overlay.setGeometry(self.cam_preview.rect())
+        self.cam_preview.installEventFilter(self)
         cam_layout.addWidget(self.cam_preview, stretch=1)
 
         cols.addWidget(cam_card, stretch=6)
@@ -321,6 +331,13 @@ class DriveView(QWidget):
         gps_hdr.addWidget(self.gps_mode_combo)
         gps_layout.addLayout(gps_hdr)
 
+        gps_body = QHBoxLayout()
+        gps_body.setSpacing(10)
+        self.speed_dial = SpeedometerArcGaugeWidget()
+        gps_body.addWidget(self.speed_dial, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        gps_metrics = QVBoxLayout()
+        gps_metrics.setSpacing(4)
         gps_grid = QGridLayout()
         gps_grid.setVerticalSpacing(2)
         lbl_spd = QLabel("SPEED (KM/H)")
@@ -335,11 +352,13 @@ class DriveView(QWidget):
         gps_grid.addWidget(lbl_dist, 0, 1)
         gps_grid.addWidget(self.gps_speed_val, 1, 0)
         gps_grid.addWidget(self.gps_dist_val, 1, 1)
-        gps_layout.addLayout(gps_grid)
+        gps_metrics.addLayout(gps_grid)
 
         self.gps_coord_lbl = QLabel("GPS: --")
         self.gps_coord_lbl.setObjectName("MonoSmall")
-        gps_layout.addWidget(self.gps_coord_lbl)
+        gps_metrics.addWidget(self.gps_coord_lbl)
+        gps_body.addLayout(gps_metrics, 1)
+        gps_layout.addLayout(gps_body)
         right_col.addWidget(gps_card)
 
         # Card C2: Live Driving-Cabin Medical Sensors
@@ -386,6 +405,9 @@ class DriveView(QWidget):
         sensor_grid.addWidget(self.drive_glu_val, 1, 1)
         sensor_grid.addWidget(self.drive_hr_val, 1, 2)
         sensor_layout.addLayout(sensor_grid)
+
+        self.ecg_waveform = EcgPulseWaveformWidget()
+        sensor_layout.addWidget(self.ecg_waveform)
         right_col.addWidget(sensor_card)
 
         # Card D: 30-Second Periodic Identity & Liveness Check
@@ -496,11 +518,20 @@ class DriveView(QWidget):
     def set_camera_index(self, index: int) -> None:
         self._camera_index = int(index)
 
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self.cam_preview and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            self.aura_overlay.setGeometry(self.cam_preview.rect())
+            self.aura_overlay.raise_()
+        return super().eventFilter(watched, event)
+
     def apply_theme(self, theme: str) -> None:
         self._theme = theme
         t = get_theme_tokens(theme)
         self.ear_waveform.set_theme(theme)
         self.pose_compass.set_theme(theme)
+        self.speed_dial.set_theme(theme)
+        self.ecg_waveform.set_theme(theme)
+        self.aura_overlay.set_theme(theme)
         self.theme_btn.setText("Daylight Mode" if theme == "dark" else "Night Mode")
         self.theme_btn.setIcon(make_icon("sun" if theme == "dark" else "moon", t["ink"], 14))
         self.recal_btn.setIcon(make_icon("refresh", t["ink"], 13))
@@ -545,6 +576,11 @@ class DriveView(QWidget):
 
         self.ear_waveform.reset()
         self.pose_compass.set_pose(None, distracted=False)
+        self.speed_dial.set_speed(0.0)
+        self.aura_overlay.set_calibration(True, 0.0)
+        self.aura_overlay.set_alert("none")
+        self.aura_overlay.setGeometry(self.cam_preview.rect())
+        self.aura_overlay.raise_()
         self.ear_spin.blockSignals(True)
         self.ear_spin.setValue(DEFAULT_EAR_THRESHOLD)
         self.ear_spin.blockSignals(False)
@@ -688,21 +724,26 @@ class DriveView(QWidget):
             self.drive_bp_val.setText("OFF")
             self.drive_glu_val.setText("OFF")
             self.drive_hr_val.setText("--")
+            self.ecg_waveform.set_vitals(0.0, "off")
             return
         self.drive_bp_val.setText(f"{reading.systolic_bp}/{reading.diastolic_bp}")
         self.drive_glu_val.setText(f"{reading.blood_glucose_mgdl:.0f} mg/dL")
         self.drive_hr_val.setText(f"{reading.heart_rate_bpm} bpm | {reading.spo2_pct:.0f}%")
+        ecg_tier = "critical" if reading.critical else ("caution" if reading.caution else "normal")
+        self.ecg_waveform.set_vitals(float(reading.heart_rate_bpm), ecg_tier)
         was_critical = self._sensor_critical
         self._sensor_critical = bool(reading.critical)
         col = t["alert"] if reading.critical else (t["warn"] if reading.caution else t["ink"])
         self.drive_bp_val.setStyleSheet(f"color: {col}; font-weight: 700;")
         self.drive_glu_val.setStyleSheet(f"color: {col}; font-weight: 700;")
         if reading.critical:
+            self.aura_overlay.set_alert("critical")
             self._apply_banner_style("Critical Vitals")
             self.audio_player.trigger("Critical Vitals")
         elif was_critical:
             beh = str(self._latest_telemetry.get("Behavior") or "Normal")
             self._apply_banner_style(beh)
+            self.aura_overlay.set_alert("none")
 
     def _update_elapsed_clock(self) -> None:
         secs = max(0, int(time.monotonic() - self._start_mono))
@@ -713,12 +754,14 @@ class DriveView(QWidget):
             self.gps_speed_val.setText("--")
             self.gps_dist_val.setText(f"{dist_km:.2f}")
             self.gps_coord_lbl.setText("GPS: OFF")
+            self.speed_dial.set_speed(0.0)
         else:
             self.gps_speed_val.setText(f"{fix.speed_kmh:.1f}")
             self.gps_dist_val.setText(f"{dist_km:.2f}")
             self.gps_coord_lbl.setText(
                 f"{fix.latitude:.5f}, {fix.longitude:.5f}  [{fix.source}]"
             )
+            self.speed_dial.set_speed(fix.speed_kmh)
 
     def _on_frame(self, img: QImage) -> None:
         if not self.chk_camera.isChecked():
@@ -806,20 +849,33 @@ class DriveView(QWidget):
 
         if calibrating:
             pct = float(telemetry.get("calibration_pct", 0.0))
+            self.aura_overlay.set_calibration(True, pct / 100.0)
+            self.aura_overlay.set_alert("critical" if self._sensor_critical else "none")
             self._apply_banner_style(
                 "Calibrating",
                 custom_title=f"CALIBRATING BASELINE ({pct:.0f}%)",
                 custom_sub=str(telemetry.get("violation_subtitle", "")),
             )
         elif stillness_alert:
+            self.aura_overlay.set_calibration(False, 1.0)
+            self.aura_overlay.set_alert("critical")
             self._apply_banner_style(
                 "Drowsy",
                 custom_title="SPOOF / STILLNESS ALERT: NO LIVE MOTION",
                 custom_sub="Static image or frozen face detected - blink or move naturally",
             )
         elif self._sensor_critical and behavior not in ("Incapacitation", "No Driver"):
+            self.aura_overlay.set_calibration(False, 1.0)
+            self.aura_overlay.set_alert("critical")
             self._apply_banner_style("Critical Vitals")
         else:
+            self.aura_overlay.set_calibration(False, 1.0)
+            if self._sensor_critical or (alert_on and behavior in ("Incapacitation", "No Driver", "Drowsy")):
+                self.aura_overlay.set_alert("critical")
+            elif alert_on:
+                self.aura_overlay.set_alert("warn")
+            else:
+                self.aura_overlay.set_alert("none")
             self._apply_banner_style(
                 behavior,
                 custom_title=str(telemetry.get("violation_title") or ""),
@@ -971,6 +1027,9 @@ class DriveView(QWidget):
         self._gps_provider.stop()
         self.pose_compass.stop()
         self.voice_wave.stop()
+        self.ecg_waveform.stop()
+        self.speed_dial.stop()
+        self.aura_overlay.stop()
         if self._id_worker is not None:
             retire_qthread(self._id_worker, 1500)
             self._id_worker = None

@@ -17,7 +17,16 @@ from PySide6.QtCore import (
     QTimer,
     Property,
 )
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QColor,
+    QConicalGradient,
+    QFont,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QRadialGradient,
+)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QStackedWidget, QWidget
 
 from app.styles import get_theme_tokens
@@ -419,10 +428,27 @@ class BiometricScanOverlay(QWidget):
         p.drawLine(QPointF(rx2, ry2), QPointF(rx2, ry2 - c_len))
 
         if self._scanning:
+            cx, cy = w * 0.5, h * 0.5
+            max_r = min(w, h) * 0.34
+            for ring_idx in range(2):
+                phase = (self._sweep + ring_idx * 0.5) % 1.0
+                r = max_r * (0.35 + 0.65 * phase)
+                ring_col = QColor(col)
+                ring_col.setAlpha(int(120 * (1.0 - phase)))
+                p.setPen(QPen(ring_col, 1.4))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(cx, cy), r, r)
+
             y_beam = ry1 + (ry2 - ry1) * (0.5 - 0.5 * math.cos(self._sweep * 2.0 * math.pi))
-            beam_col = QColor(col)
-            beam_col.setAlpha(150)
-            p.setPen(QPen(beam_col, 2.0))
+            beam_grad = QLinearGradient(rx1 + 6, y_beam, rx2 - 6, y_beam)
+            edge_col = QColor(col)
+            edge_col.setAlpha(0)
+            mid_col = QColor(col)
+            mid_col.setAlpha(185)
+            beam_grad.setColorAt(0.0, edge_col)
+            beam_grad.setColorAt(0.5, mid_col)
+            beam_grad.setColorAt(1.0, edge_col)
+            p.setPen(QPen(beam_grad, 2.2))
             p.drawLine(QPointF(rx1 + 6, y_beam), QPointF(rx2 - 6, y_beam))
 
 
@@ -502,3 +528,360 @@ class SafetyScoreRingWidget(QWidget):
         p.setPen(QColor(t["ink_sec"]))
         p.setFont(QFont("IBM Plex Sans", 10, QFont.Weight.DemiBold))
         p.drawText(rect.adjusted(0, 22, 0, 22), Qt.AlignmentFlag.AlignCenter, f"GRADE {self._grade}")
+
+
+class EcgPulseWaveformWidget(QWidget):
+    """Real-time phosphor ECG P-QRS-T trace synced to cabin sensor heart rate & clinical tier."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setMinimumHeight(46)
+        self.setMaximumHeight(58)
+        self._theme = "light"
+        self._bpm = 72.0
+        self._level = "normal"  # normal | caution | critical | off
+        self._samples: deque[float] = deque([0.0] * 108, maxlen=108)
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    def set_theme(self, theme: str) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_vitals(self, bpm: float, level: str = "normal") -> None:
+        self._bpm = max(38.0, min(195.0, float(bpm))) if level != "off" else 0.0
+        self._level = str(level or "normal").lower()
+        if self._level == "off":
+            self._samples.append(0.0)
+            self._timer.stop()
+        elif not self._timer.isActive():
+            self._timer.start()
+        self.update()
+
+    def stop(self) -> None:
+        self._timer.stop()
+
+    @staticmethod
+    def _pqrst(u: float) -> float:
+        """Evaluate synthetic normalized P-QRS-T cardiac deflection for phase u in [0, 1)."""
+        def _gauss(x: float, mu: float, sigma: float) -> float:
+            d = (x - mu) / sigma
+            return math.exp(-0.5 * d * d)
+
+        p = 0.16 * _gauss(u, 0.16, 0.032)
+        q = -0.18 * _gauss(u, 0.28, 0.012)
+        r = 1.00 * _gauss(u, 0.31, 0.011)
+        s = -0.32 * _gauss(u, 0.34, 0.013)
+        t = 0.28 * _gauss(u, 0.56, 0.048)
+        return p + q + r + s + t
+
+    def _tick(self) -> None:
+        if self._level == "off" or self._bpm <= 0:
+            self._samples.append(0.0)
+        else:
+            beats_per_sec = self._bpm / 60.0
+            self._phase = (self._phase + beats_per_sec * 0.033) % 1.0
+            self._samples.append(self._pqrst(self._phase))
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        t = get_theme_tokens(self._theme)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = self.rect().adjusted(2, 2, -2, -2)
+        bg = QColor(t["bg_subtle"])
+        border = QColor(t["border"])
+        p.setBrush(bg)
+        p.setPen(QPen(border, 1))
+        p.drawRoundedRect(rect, 8, 8)
+
+        # Subtle clinical monitor baseline & dashed grid
+        mid_y = rect.center().y() + 4
+        grid_pen = QPen(border, 0.8, Qt.PenStyle.DotLine)
+        p.setPen(grid_pen)
+        p.drawLine(rect.left() + 6, int(mid_y), rect.right() - 6, int(mid_y))
+
+        color_map = {
+            "normal": QColor(t["ok"]),
+            "caution": QColor(t["warn"]),
+            "critical": QColor(t["alert"]),
+            "off": QColor(t["ink_muted"]),
+        }
+        trace_col = color_map.get(self._level, QColor(t["ok"]))
+
+        vals = list(self._samples)
+        n = len(vals)
+        if n < 2:
+            return
+        usable_w = max(10, rect.width() - 16)
+        amp_up = max(8.0, (rect.height() - 14) * 0.62)
+        x0 = rect.left() + 8
+
+        path = QPainterPath()
+        pts: list[QPointF] = []
+        for idx, v in enumerate(vals):
+            x = x0 + (idx / (n - 1)) * usable_w
+            y = mid_y - v * amp_up
+            y = max(rect.top() + 4.0, min(rect.bottom() - 4.0, y))
+            pt = QPointF(x, y)
+            pts.append(pt)
+            if idx == 0:
+                path.moveTo(pt)
+            else:
+                path.lineTo(pt)
+
+        # Soft glow under-stroke + phosphor fade-tail gradient
+        grad = QLinearGradient(x0, mid_y, x0 + usable_w, mid_y)
+        tail = QColor(trace_col)
+        tail.setAlpha(45)
+        head = QColor(trace_col)
+        head.setAlpha(245)
+        grad.setColorAt(0.0, tail)
+        grad.setColorAt(0.65, trace_col)
+        grad.setColorAt(1.0, head)
+
+        glow = QColor(trace_col)
+        glow.setAlpha(65)
+        p.setPen(QPen(glow, 4.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPath(path)
+
+        p.setPen(QPen(grad, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(path)
+
+        # Leading active phosphor beam dot
+        last_pt = pts[-1]
+        p.setPen(Qt.PenStyle.NoPen)
+        halo = QColor(trace_col)
+        halo.setAlpha(110)
+        p.setBrush(halo)
+        p.drawEllipse(last_pt, 5.2, 5.2)
+        p.setBrush(QColor(trace_col))
+        p.drawEllipse(last_pt, 2.7, 2.7)
+
+
+class SpeedometerArcGaugeWidget(QWidget):
+    """240-degree automotive speed dial with eased needle and live km/h readout."""
+
+    def __init__(self, parent: Optional[QWidget] = None, max_speed: float = 140.0) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(102, 86)
+        self.setMaximumSize(128, 98)
+        self._theme = "light"
+        self._max_speed = max(60.0, float(max_speed))
+        self._target_speed = 0.0
+        self._display_speed = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    def set_theme(self, theme: str) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_speed(self, speed_kmh: float) -> None:
+        self._target_speed = max(0.0, min(self._max_speed, float(speed_kmh or 0.0)))
+        if abs(self._target_speed - self._display_speed) > 0.15 and not self._timer.isActive():
+            self._timer.start()
+        self.update()
+
+    def stop(self) -> None:
+        self._timer.stop()
+
+    def _tick(self) -> None:
+        diff = self._target_speed - self._display_speed
+        if abs(diff) > 0.15:
+            self._display_speed += diff * 0.20
+            self.update()
+        elif self._display_speed != self._target_speed:
+            self._display_speed = self._target_speed
+            self.update()
+
+    def paintEvent(self, _event) -> None:
+        t = get_theme_tokens(self._theme)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        side = min(self.width(), self.height()) - 12
+        if side < 40:
+            return
+        cx = self.width() * 0.5
+        cy = self.height() * 0.56
+        radius = side * 0.44
+        arc_rect = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+
+        # Qt drawArc uses counter-clockwise degrees starting at 3 o'clock:
+        # 210 deg = bottom-left (~8 o'clock), sweeping -240 deg clockwise to -30 deg (~4 o'clock).
+        start_deg = 210.0
+        span_total = -240.0
+        ratio = max(0.0, min(1.0, self._display_speed / self._max_speed))
+
+        # Track
+        track_pen = QPen(QColor(t["border"]), 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(track_pen)
+        p.drawArc(arc_rect, int(start_deg * 16), int(span_total * 16))
+
+        # Speed ticks
+        for idx in range(9):
+            frac = idx / 8.0
+            deg = start_deg + span_total * frac
+            rad = math.radians(deg)
+            r_in = radius - 8.5 if idx % 2 == 0 else radius - 6.0
+            r_out = radius - 2.0
+            pt1 = QPointF(cx + r_in * math.cos(rad), cy - r_in * math.sin(rad))
+            pt2 = QPointF(cx + r_out * math.cos(rad), cy - r_out * math.sin(rad))
+            p.setPen(QPen(QColor(t["ink_muted"]), 1.4 if idx % 2 == 0 else 1.0))
+            p.drawLine(pt1, pt2)
+
+        # Active illuminated arc
+        if ratio > 0.01:
+            if self._display_speed >= 105:
+                arc_col = QColor(t["alert"])
+            elif self._display_speed >= 80:
+                arc_col = QColor(t["warn"])
+            else:
+                arc_col = QColor(t["accent"])
+            glow = QColor(arc_col)
+            glow.setAlpha(60)
+            p.setPen(QPen(glow, 9.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(arc_rect, int(start_deg * 16), int(span_total * ratio * 16))
+            p.setPen(QPen(arc_col, 5.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(arc_rect, int(start_deg * 16), int(span_total * ratio * 16))
+
+        # Needle tip marker
+        needle_deg = start_deg + span_total * ratio
+        n_rad = math.radians(needle_deg)
+        p.setPen(QPen(QColor(t["ink"]), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(
+            QPointF(cx + (radius - 13.0) * math.cos(n_rad), cy - (radius - 13.0) * math.sin(n_rad)),
+            QPointF(cx + (radius + 1.0) * math.cos(n_rad), cy - (radius + 1.0) * math.sin(n_rad)),
+        )
+
+        # Digital tabular readout
+        p.setPen(QColor(t["ink"]))
+        p.setFont(QFont("IBM Plex Mono", 14, QFont.Weight.Bold))
+        p.drawText(
+            QRectF(cx - 34, cy - 12, 68, 22),
+            Qt.AlignmentFlag.AlignCenter,
+            f"{int(round(self._display_speed))}",
+        )
+        p.setPen(QColor(t["ink_muted"]))
+        p.setFont(QFont("IBM Plex Sans", 7, QFont.Weight.DemiBold))
+        p.drawText(QRectF(cx - 34, cy + 8, 68, 14), Qt.AlignmentFlag.AlignCenter, "KM/H")
+
+
+class CockpitAlertAuraOverlay(QWidget):
+    """Animated camera HUD overlay: orbital startup calibration halo + alert perimeter aura."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._theme = "dark"
+        self._calibrating = False
+        self._cal_progress = 0.0
+        self._alert_level = "none"  # none | warn | critical
+        self._angle = 0.0
+        self._pulse = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+
+    def set_theme(self, theme: str) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_calibration(self, active: bool, progress: float = 0.0) -> None:
+        self._calibrating = bool(active)
+        self._cal_progress = max(0.0, min(1.0, float(progress)))
+        self._sync_timer()
+
+    def set_alert(self, level: str) -> None:
+        self._alert_level = str(level or "none").lower()
+        self._sync_timer()
+
+    def _sync_timer(self) -> None:
+        active = self._calibrating or self._alert_level in ("warn", "critical")
+        if active and not self._timer.isActive():
+            self._timer.start()
+        elif not active and self._timer.isActive():
+            self._timer.stop()
+        self.update()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self._calibrating = False
+        self._alert_level = "none"
+
+    def _tick(self) -> None:
+        self._angle = (self._angle + 3.2) % 360.0
+        self._pulse = (self._pulse + 0.16) % (2.0 * math.pi)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        if not self._calibrating and self._alert_level == "none":
+            return
+        t = get_theme_tokens(self._theme)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        if w < 40 or h < 40:
+            return
+
+        # 1. Breathing HUD perimeter aura during active driving alert or critical vitals
+        if self._alert_level in ("warn", "critical"):
+            base_col = QColor(t["alert"] if self._alert_level == "critical" else t["warn"])
+            breath = 0.55 + 0.45 * math.sin(self._pulse)
+            border_alpha = int((145 if self._alert_level == "critical" else 95) * breath + 45)
+            frame_col = QColor(base_col)
+            frame_col.setAlpha(max(50, min(230, border_alpha)))
+            p.setPen(QPen(frame_col, 3.2 if self._alert_level == "critical" else 2.2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(4.0, 4.0, w - 8.0, h - 8.0), 8.0, 8.0)
+
+            # Subtle inner corner vignette glow
+            rad_grad = QRadialGradient(w * 0.5, h * 0.5, max(w, h) * 0.62)
+            clear = QColor(base_col)
+            clear.setAlpha(0)
+            edge = QColor(base_col)
+            edge.setAlpha(int((55 if self._alert_level == "critical" else 30) * breath))
+            rad_grad.setColorAt(0.68, clear)
+            rad_grad.setColorAt(1.0, edge)
+            p.fillRect(self.rect(), rad_grad)
+
+        # 2. Orbital calibration radar halo centered over driver face zone
+        if self._calibrating:
+            accent = QColor(t["accent"])
+            cx, cy = w * 0.5, h * 0.46
+            r = min(w, h) * 0.24
+            ring_rect = QRectF(cx - r, cy - r, r * 2.0, r * 2.0)
+
+            track = QColor(accent)
+            track.setAlpha(60)
+            p.setPen(QPen(track, 2.0, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(ring_rect)
+
+            # Sweeping conical radar shimmer
+            sweep_grad = QConicalGradient(QPointF(cx, cy), -self._angle)
+            c_head = QColor(accent)
+            c_head.setAlpha(155)
+            c_tail = QColor(accent)
+            c_tail.setAlpha(0)
+            sweep_grad.setColorAt(0.0, c_head)
+            sweep_grad.setColorAt(0.28, c_tail)
+            sweep_grad.setColorAt(1.0, c_tail)
+            p.setPen(QPen(sweep_grad, 3.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(ring_rect, 0, 360 * 16)
+
+            # Actual calibration progress outer arc
+            prog_rect = ring_rect.adjusted(-7, -7, 7, 7)
+            prog_col = QColor(t["ok"])
+            prog_col.setAlpha(210)
+            p.setPen(QPen(prog_col, 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(prog_rect, 90 * 16, -int(self._cal_progress * 360 * 16))
+

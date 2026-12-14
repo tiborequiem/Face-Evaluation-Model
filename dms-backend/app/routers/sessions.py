@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import sqlite3
+from typing import Optional
 import uuid
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, status
 
 from app.config import SFACE_COSINE_THRESHOLD
 from app.database import get_connection
 from app.schemas import (
+    CompletedEventsResponse,
     EventBatchRequest,
     EventBatchResponse,
     IdentityCheckRequest,
@@ -19,6 +21,7 @@ from app.schemas import (
     SessionStartRequest,
     SessionStartResponse,
     SessionSummaryOut,
+    TelemetryEventOut,
 )
 from app.scoring import compute_gps_metrics, compute_identity_metrics, compute_safety_metrics
 from app.security import deserialize_embedding, verify_face_embedding
@@ -424,3 +427,59 @@ def list_driver_own_sessions(driver_id: int) -> list[SessionSummaryOut]:
         )
         for r in rows
     ]
+
+
+@router.get("/driver/{driver_id}/events", response_model=CompletedEventsResponse)
+def list_driver_own_events(
+    driver_id: int,
+    session_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=1500, ge=1, le=5000),
+) -> CompletedEventsResponse:
+    """Driver-facing endpoint returning telemetry events for a driver's sessions."""
+    with get_connection() as conn:
+        driver = conn.execute(
+            "SELECT id, role FROM users WHERE id = ?", (driver_id,)
+        ).fetchone()
+        if driver is None or driver["role"] != "driver":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Driver account not found.",
+            )
+        sql = """
+            SELECT id, session_id, driver_id, timestamp, behavior, ear, head_pose,
+                   confidence, alert, duration_sec, latitude, longitude, speed_kmh
+            FROM telemetry_events
+            WHERE driver_id = ?
+        """
+        params: list[object] = [driver_id]
+        if session_id:
+            sql += " AND session_id = ?"
+            params.append(session_id)
+        sql += " ORDER BY timestamp ASC, id ASC LIMIT ?"
+        params.append(limit)
+        rows = conn.execute(sql, params).fetchall()
+
+    items = [
+        TelemetryEventOut(
+            id=int(r["id"]),
+            session_id=str(r["session_id"]),
+            driver_id=int(r["driver_id"]),
+            timestamp=str(r["timestamp"]),
+            behavior=str(r["behavior"]),
+            ear=r["ear"],
+            head_pose=r["head_pose"],
+            confidence=r["confidence"],
+            alert=bool(r["alert"]),
+            duration_sec=float(r["duration_sec"] or 1.0),
+            latitude=r["latitude"],
+            longitude=r["longitude"],
+            speed_kmh=r["speed_kmh"],
+        )
+        for r in rows
+    ]
+    return CompletedEventsResponse(
+        driver_id=driver_id,
+        session_id=session_id,
+        total=len(items),
+        items=items,
+    )
