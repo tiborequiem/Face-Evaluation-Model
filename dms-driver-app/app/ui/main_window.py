@@ -78,7 +78,11 @@ class MainWindow(QMainWindow):
     def _on_session_started(self, session_data: dict[str, Any]) -> None:
         if self._driver is None:
             return
-        self.drive_view.start_session(self._driver, session_data)
+        self.drive_view.start_session(
+            self._driver,
+            session_data,
+            sensor_mode=self.checkin_view.get_sensor_mode(),
+        )
         self.stack.setCurrentWidgetAnimated(self.drive_view)
 
     def _on_session_ended(self) -> None:

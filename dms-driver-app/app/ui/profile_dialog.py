@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -235,40 +234,15 @@ class ProfileDialog(QDialog):
         med_fields = QGridLayout()
         med_fields.setHorizontalSpacing(8)
         med_fields.setVerticalSpacing(6)
-        c_locale = QLocale.c()
 
-        lbl_cert = QLabel("CERT EXPIRY (YYYY-MM-DD)")
+        lbl_cert = QLabel("MEDICAL CERTIFICATE EXPIRY (YYYY-MM-DD)")
         lbl_cert.setObjectName("FieldLabel")
         self.med_cert_edit = QLineEdit()
         self.med_cert_edit.setPlaceholderText("2027-06-30")
 
-        lbl_rbp = QLabel("RESTING BP (SYS / DIA)")
-        lbl_rbp.setObjectName("FieldLabel")
-        bp_row = QHBoxLayout()
-        bp_row.setSpacing(6)
-        self.med_sys_spin = QSpinBox()
-        self.med_sys_spin.setLocale(c_locale)
-        self.med_sys_spin.setRange(0, 260)
-        self.med_sys_spin.setSpecialValueText("--")
-        self.med_dia_spin = QSpinBox()
-        self.med_dia_spin.setLocale(c_locale)
-        self.med_dia_spin.setRange(0, 160)
-        self.med_dia_spin.setSpecialValueText("--")
-        bp_row.addWidget(self.med_sys_spin)
-        bp_row.addWidget(QLabel("/"))
-        bp_row.addWidget(self.med_dia_spin)
-
-        lbl_bglu = QLabel("GLUCOSE (mg/dL)")
-        lbl_bglu.setObjectName("FieldLabel")
-        self.med_glu_spin = QDoubleSpinBox()
-        self.med_glu_spin.setLocale(c_locale)
-        self.med_glu_spin.setRange(0.0, 600.0)
-        self.med_glu_spin.setDecimals(0)
-        self.med_glu_spin.setSpecialValueText("--")
-        self.med_sys_spin.setMinimumWidth(78)
-        self.med_dia_spin.setMinimumWidth(78)
-        self.med_glu_spin.setMinimumWidth(84)
-        self.med_cert_edit.setMinimumWidth(120)
+        lbl_sensor_hint = QLabel("Live BP, glucose, pulse & sleep are streamed automatically by driving-cabin sensors.")
+        lbl_sensor_hint.setObjectName("MonoSmall")
+        lbl_sensor_hint.setWordWrap(True)
 
         lbl_mnotes = QLabel("PRIVATE DRIVER MEDICAL NOTES (NOT SHARED WITH EMPLOYER)")
         lbl_mnotes.setObjectName("FieldLabel")
@@ -276,13 +250,10 @@ class ProfileDialog(QDialog):
         self.med_notes_edit.setPlaceholderText("Medication timing, doctor notes, etc.")
 
         med_fields.addWidget(lbl_cert, 0, 0)
-        med_fields.addWidget(lbl_rbp, 0, 1)
-        med_fields.addWidget(lbl_bglu, 0, 2)
         med_fields.addWidget(self.med_cert_edit, 1, 0)
-        med_fields.addLayout(bp_row, 1, 1)
-        med_fields.addWidget(self.med_glu_spin, 1, 2)
-        med_fields.addWidget(lbl_mnotes, 2, 0, 1, 3)
-        med_fields.addWidget(self.med_notes_edit, 3, 0, 1, 3)
+        med_fields.addWidget(lbl_sensor_hint, 2, 0)
+        med_fields.addWidget(lbl_mnotes, 3, 0)
+        med_fields.addWidget(self.med_notes_edit, 4, 0)
         med_layout.addLayout(med_fields)
 
         med_btn_row = QHBoxLayout()
@@ -396,9 +367,6 @@ class ProfileDialog(QDialog):
         self.chk_vision.setChecked(bool(m.get("has_vision_correction")))
         self.chk_sedating.setChecked(bool(m.get("sedating_medication")))
         self.med_cert_edit.setText(str(m.get("medical_cert_expiry") or ""))
-        self.med_sys_spin.setValue(int(m.get("resting_systolic") or 0))
-        self.med_dia_spin.setValue(int(m.get("resting_diastolic") or 0))
-        self.med_glu_spin.setValue(float(m.get("baseline_glucose_mgdl") or 0.0))
         self.med_notes_edit.setText(str(m.get("driver_notes") or ""))
         self._apply_medical_badge(
             str(m.get("medical_status") or "UNRECORDED"),
@@ -408,12 +376,6 @@ class ProfileDialog(QDialog):
     def _handle_save_medical(self) -> None:
         self._clear_error()
         uid = int(self._driver["id"])
-        sys_v = int(self.med_sys_spin.value())
-        dia_v = int(self.med_dia_spin.value())
-        glu_v = float(self.med_glu_spin.value())
-        if sys_v > 0 and dia_v > 0 and dia_v >= sys_v:
-            self._show_banner("Resting diastolic BP must be lower than systolic BP.")
-            return
         self.save_med_btn.setEnabled(False)
         self.save_med_btn.setText("Saving...")
         self._run_api(
@@ -425,9 +387,6 @@ class ProfileDialog(QDialog):
                 has_vision_correction=self.chk_vision.isChecked(),
                 sedating_medication=self.chk_sedating.isChecked(),
                 medical_cert_expiry=self.med_cert_edit.text().strip() or None,
-                resting_systolic=sys_v if sys_v >= 60 else None,
-                resting_diastolic=dia_v if dia_v >= 40 else None,
-                baseline_glucose_mgdl=glu_v if glu_v >= 20 else None,
                 driver_notes=self.med_notes_edit.text().strip() or None,
             ),
             self._on_medical_saved,

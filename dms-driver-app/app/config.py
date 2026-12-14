@@ -113,6 +113,12 @@ VOICE_WARNINGS: dict[str, dict[str, object]] = {
         "cooldown_sec": 4.0,
         "notes": [(1700, 180), (1300, 180), (1700, 220)],
     },
+    "Critical Vitals": {
+        "voice_key": "critical_vitals",
+        "phrase": "Critical medical sensor alert! Vitals outside safe range. Please pull over safely.",
+        "cooldown_sec": 6.0,
+        "notes": [(1650, 160), (1250, 160), (1650, 200)],
+    },
 }
 
 BEHAVIOR_COLORS: dict[str, str] = {
@@ -174,6 +180,12 @@ VIOLATION_COPY: dict[str, dict[str, str]] = {
     "Incapacitation": {
         "title": "EMERGENCY: MEDICAL / INCAPACITATION",
         "subtitle": "Unresponsive slump or blackout risk detected - pull over safely!",
+        "accent": "#B91C1C",
+        "bg": "#FEE2E2",
+    },
+    "Critical Vitals": {
+        "title": "EMERGENCY: CABIN SENSOR CRITICAL VITALS",
+        "subtitle": "Cabin BP/glucose telemetry critically unsafe - pull over safely!",
         "accent": "#B91C1C",
         "bg": "#FEE2E2",
     },

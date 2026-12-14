@@ -541,8 +541,41 @@ def test_medical_profile_and_pre_shift_vitals_client(live_backend_url: str) -> N
     assert client.list_driver_health_checks(did)["ok"] is True
 
 
+def test_cabin_medical_sensor_provider_modes() -> None:
+    from app.sensors import CabinMedicalSensorProvider
+
+    prov = CabinMedicalSensorProvider(mode="normal")
+    normal = prov.read_snapshot(now=10.0)
+    assert normal is not None
+    assert not normal.critical
+    assert 105 <= normal.systolic_bp <= 135
+    payload = normal.to_health_payload()
+    assert payload["blood_glucose_mgdl"] == normal.blood_glucose_mgdl
+
+    prov.set_driver_conditions(has_hypertension=True, has_diabetes=True)
+    chronic = prov.read_snapshot(now=10.0)
+    assert chronic is not None
+    assert chronic.systolic_bp >= 122
+    assert chronic.blood_glucose_mgdl >= 115.0
+
+    prov.set_mode("hold_bp")
+    crisis = prov.read_snapshot(now=10.0)
+    assert crisis is not None and crisis.critical is True
+    assert crisis.systolic_bp >= 180
+
+    prov.set_mode("hold_hypo")
+    hypo = prov.read_snapshot(now=10.0)
+    assert hypo is not None and hypo.critical is True
+    assert hypo.blood_glucose_mgdl < 70.0
+
+    prov.set_mode("off")
+    assert prov.read_snapshot() is None
+
+
 def test_pyside6_mainwindow_clean_launch_and_close(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from app import workers
+    monkeypatch.setattr(workers, "open_camera_with_retry", lambda *a, **kw: None)
     from PySide6.QtCore import QLocale
     from PySide6.QtWidgets import QApplication
     from app.styles import STARK_LIGHT_QSS
@@ -629,6 +662,11 @@ def test_pyside6_mainwindow_clean_launch_and_close(monkeypatch: pytest.MonkeyPat
         }
     )
     assert win.drive_view.ear_spin.value() == pytest.approx(0.24, abs=1e-3)
+    win.drive_view.set_sensor_mode("hold_hypo")
+    assert win.drive_view._sensor_critical is True
+    assert "mg/dL" in win.drive_view.drive_glu_val.text()
+    win.drive_view.set_sensor_mode("normal")
+    assert win.drive_view._sensor_critical is False
 
     rcp = PostDriveReceiptDialog({"session_id": "sess_ui_1", "safety_score": 92.0, "grade": "A"}, parent=win)
     rcp.close()

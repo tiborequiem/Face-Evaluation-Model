@@ -53,22 +53,31 @@ def wait_for_background_threads(wait_ms: int = 4000) -> None:
     """Wait briefly for any still-running background workers before app exit."""
     with _RETIRED_LOCK:
         pending = list(_LIVE_THREADS | set(_RETIRED_THREADS))
-    deadline = time.monotonic() + max(0.05, wait_ms / 1000.0)
     for w in pending:
-        remaining = int(max(50, (deadline - time.monotonic()) * 1000))
         try:
             if hasattr(w, "stop"):
                 w.stop()  # type: ignore[attr-defined]
-            if w.isRunning():
-                w.wait(remaining)
         except Exception:
             pass
+    deadline = time.monotonic() + max(0.05, wait_ms / 1000.0)
+    finished: list[QThread] = []
+    for w in pending:
+        remaining = int(max(50, (deadline - time.monotonic()) * 1000))
+        try:
+            if w.isRunning():
+                w.wait(remaining)
+            if not w.isRunning():
+                finished.append(w)
+        except Exception:
+            finished.append(w)
     with _RETIRED_LOCK:
-        _LIVE_THREADS.clear()
-        _RETIRED_THREADS.clear()
+        for w in finished:
+            _LIVE_THREADS.discard(w)
+            if w in _RETIRED_THREADS:
+                _RETIRED_THREADS.remove(w)
 
 
-atexit.register(wait_for_background_threads, 6000)
+atexit.register(wait_for_background_threads, 8000)
 
 
 def retire_qthread(worker: Optional[QThread], wait_ms: int = 2500) -> None:
@@ -659,6 +668,8 @@ class IdentityCheckWorker(_TrackedQThread):
         return False
 
     def run(self) -> None:
+        if self._stop_event.is_set():
+            return
         try:
             biometrics = FaceBiometrics(auto_download=True)
         except Exception as exc:
@@ -666,6 +677,8 @@ class IdentityCheckWorker(_TrackedQThread):
                 self.check_completed.emit(
                     {"ok": False, "status": "ERROR", "message": str(exc)}
                 )
+            return
+        if self._stop_event.is_set():
             return
 
         remaining = self.interval_sec

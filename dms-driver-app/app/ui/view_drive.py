@@ -26,6 +26,7 @@ from app.api_client import DriverApiClient
 from app.audio_alert import AlertAudioPlayer
 from app.config import DEFAULT_EAR_THRESHOLD, IDENTITY_CHECK_INTERVAL_SEC, VIOLATION_COPY
 from app.gps import GPSProvider
+from app.sensors import CabinMedicalSensorProvider
 from app.styles import get_theme_tokens
 from app.ui.animations import EarWaveformWidget, HeadPoseCompassWidget, VoiceWaveWidget
 from app.ui.dialog_receipt import PostDriveReceiptDialog
@@ -69,6 +70,8 @@ class DriveView(QWidget):
         self._batch_worker: Optional[TelemetryBatchWorker] = None
         self._end_worker: Optional[ApiCallWorker] = None
         self._gps_provider = GPSProvider(mode="auto")
+        self._sensor_provider = CabinMedicalSensorProvider(mode="normal")
+        self._sensor_critical = False
 
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1000)
@@ -339,6 +342,52 @@ class DriveView(QWidget):
         gps_layout.addWidget(self.gps_coord_lbl)
         right_col.addWidget(gps_card)
 
+        # Card C2: Live Driving-Cabin Medical Sensors
+        sensor_card = QFrame()
+        sensor_card.setObjectName("Card")
+        sensor_layout = QVBoxLayout(sensor_card)
+        sensor_layout.setContentsMargins(12, 8, 12, 8)
+        sensor_layout.setSpacing(4)
+
+        sensor_hdr = QHBoxLayout()
+        sensor_title = QLabel("CABIN MEDICAL SENSORS")
+        sensor_title.setObjectName("SectionHeading")
+        self.sensor_mode_combo = QComboBox()
+        self.sensor_mode_combo.setMinimumHeight(26)
+        self.sensor_mode_combo.addItem("Live Normal", "normal")
+        self.sensor_mode_combo.addItem("Sim: Caution BP", "caution")
+        self.sensor_mode_combo.addItem("Sim: BP Crisis", "hold_bp")
+        self.sensor_mode_combo.addItem("Sim: Hypo <70", "hold_hypo")
+        self.sensor_mode_combo.addItem("Sensors Off", "off")
+        self.sensor_mode_combo.currentIndexChanged.connect(self._on_sensor_mode_changed)
+        sensor_hdr.addWidget(sensor_title)
+        sensor_hdr.addStretch(1)
+        sensor_hdr.addWidget(self.sensor_mode_combo)
+        sensor_layout.addLayout(sensor_hdr)
+
+        sensor_grid = QGridLayout()
+        sensor_grid.setVerticalSpacing(2)
+        lbl_sbp = QLabel("BP (MMHG)")
+        lbl_sbp.setObjectName("SectionHeading")
+        lbl_sglu = QLabel("CGM GLUCOSE")
+        lbl_sglu.setObjectName("SectionHeading")
+        lbl_shr = QLabel("PULSE / SPO2")
+        lbl_shr.setObjectName("SectionHeading")
+        self.drive_bp_val = QLabel("116/75")
+        self.drive_bp_val.setObjectName("DriveStatMono")
+        self.drive_glu_val = QLabel("96 mg/dL")
+        self.drive_glu_val.setObjectName("DriveStatMono")
+        self.drive_hr_val = QLabel("72 bpm · 98%")
+        self.drive_hr_val.setObjectName("DriveStatMono")
+        sensor_grid.addWidget(lbl_sbp, 0, 0)
+        sensor_grid.addWidget(lbl_sglu, 0, 1)
+        sensor_grid.addWidget(lbl_shr, 0, 2)
+        sensor_grid.addWidget(self.drive_bp_val, 1, 0)
+        sensor_grid.addWidget(self.drive_glu_val, 1, 1)
+        sensor_grid.addWidget(self.drive_hr_val, 1, 2)
+        sensor_layout.addLayout(sensor_grid)
+        right_col.addWidget(sensor_card)
+
         # Card D: 30-Second Periodic Identity & Liveness Check
         id_card = QFrame()
         id_card.setObjectName("Card")
@@ -467,16 +516,24 @@ class DriveView(QWidget):
         else:
             ear_color = t["alert"] if float(ear) < thresh else t["ink"]
             self.ear_val.setStyleSheet(f"color: {ear_color};")
+        self._refresh_cabin_sensors()
 
     def _update_mute_icon(self) -> None:
         t = get_theme_tokens(self._theme)
         muted = self.mute_btn.isChecked()
         self.mute_btn.setIcon(make_icon("volume_off" if muted else "volume_on", t["ink"], 14))
 
-    def start_session(self, driver: dict[str, Any], session_data: dict[str, Any]) -> None:
+    def start_session(
+        self,
+        driver: dict[str, Any],
+        session_data: dict[str, Any],
+        sensor_mode: str = "normal",
+    ) -> None:
         self.stop_workers()
         self._driver = driver
         self._session_id = str(session_data["session_id"])
+        self._sensor_critical = False
+        self.set_sensor_mode(sensor_mode)
         self._start_mono = time.monotonic()
         self._last_enqueued_mono = 0.0
         self._last_enqueued_behavior = None
@@ -609,9 +666,48 @@ class DriveView(QWidget):
         mode = str(self.gps_mode_combo.currentData() or "auto")
         self._gps_provider.set_mode(mode)
 
+    def set_sensor_mode(self, mode: str) -> None:
+        self._sensor_provider.set_mode(mode)
+        idx = self.sensor_mode_combo.findData(mode)
+        if idx >= 0:
+            self.sensor_mode_combo.blockSignals(True)
+            self.sensor_mode_combo.setCurrentIndex(idx)
+            self.sensor_mode_combo.blockSignals(False)
+        self._refresh_cabin_sensors()
+
+    def _on_sensor_mode_changed(self) -> None:
+        mode = str(self.sensor_mode_combo.currentData() or "normal")
+        self._sensor_provider.set_mode(mode)
+        self._refresh_cabin_sensors()
+
+    def _refresh_cabin_sensors(self) -> None:
+        reading = self._sensor_provider.read_snapshot()
+        t = get_theme_tokens(self._theme)
+        if reading is None:
+            self._sensor_critical = False
+            self.drive_bp_val.setText("OFF")
+            self.drive_glu_val.setText("OFF")
+            self.drive_hr_val.setText("--")
+            return
+        self.drive_bp_val.setText(f"{reading.systolic_bp}/{reading.diastolic_bp}")
+        self.drive_glu_val.setText(f"{reading.blood_glucose_mgdl:.0f} mg/dL")
+        self.drive_hr_val.setText(f"{reading.heart_rate_bpm} bpm | {reading.spo2_pct:.0f}%")
+        was_critical = self._sensor_critical
+        self._sensor_critical = bool(reading.critical)
+        col = t["alert"] if reading.critical else (t["warn"] if reading.caution else t["ink"])
+        self.drive_bp_val.setStyleSheet(f"color: {col}; font-weight: 700;")
+        self.drive_glu_val.setStyleSheet(f"color: {col}; font-weight: 700;")
+        if reading.critical:
+            self._apply_banner_style("Critical Vitals")
+            self.audio_player.trigger("Critical Vitals")
+        elif was_critical:
+            beh = str(self._latest_telemetry.get("Behavior") or "Normal")
+            self._apply_banner_style(beh)
+
     def _update_elapsed_clock(self) -> None:
         secs = max(0, int(time.monotonic() - self._start_mono))
         self.elapsed_val.setText(f"{secs // 60:02d}:{secs % 60:02d}")
+        self._refresh_cabin_sensors()
         fix, dist_km = self._gps_provider.get_snapshot()
         if fix is None:
             self.gps_speed_val.setText("--")
@@ -721,6 +817,8 @@ class DriveView(QWidget):
                 custom_title="SPOOF / STILLNESS ALERT: NO LIVE MOTION",
                 custom_sub="Static image or frozen face detected - blink or move naturally",
             )
+        elif self._sensor_critical and behavior not in ("Incapacitation", "No Driver"):
+            self._apply_banner_style("Critical Vitals")
         else:
             self._apply_banner_style(
                 behavior,
