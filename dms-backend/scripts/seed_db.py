@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import random
 import sys
@@ -16,6 +17,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from app.config import FACE_EMBEDDING_DIM, SFACE_COSINE_THRESHOLD, get_db_path
 from app.database import get_connection, init_db, reset_db
+from app.medical import evaluate_pre_shift_clearance
 from app.scoring import compute_gps_metrics, compute_identity_metrics, compute_safety_metrics
 from app.security import hash_password, normalize_embedding, serialize_embedding
 
@@ -515,6 +517,8 @@ def seed_database(
             else:
                 driver_id = int(existing["id"])
 
+            _seed_driver_medical(conn, driver_id, drv["email"], base_time)
+
             for s_idx, s_spec in enumerate(drv["sessions"], start=1):
                 existing_sess = conn.execute(
                     "SELECT id FROM sessions WHERE id = ?", (s_spec["id"],)
@@ -644,6 +648,171 @@ def seed_database(
         "created_events": created_events,
         "created_checks": created_checks,
     }
+
+
+def _seed_driver_medical(
+    conn: Any, driver_id: int, email: str, base_time: datetime
+) -> None:
+    """Idempotently populate medical profiles and pre-shift vitals for demo drivers."""
+    presets: dict[str, dict[str, Any]] = {
+        "marcus.vance@fleetguard.io": {
+            "has_hypertension": False,
+            "has_diabetes": False,
+            "has_sleep_apnea": False,
+            "has_vision_correction": False,
+            "sedating_medication": False,
+            "cert_days_offset": 240,
+            "resting_systolic": 116,
+            "resting_diastolic": 74,
+            "baseline_glucose_mgdl": 94.0,
+            "checks": [
+                (118, 76, 96.0, 68, 7.6, False, False, False, 0),
+                (115, 74, 92.0, 66, 7.9, False, False, False, 48),
+            ],
+        },
+        "elena.rostova@fleetguard.io": {
+            "has_hypertension": True,
+            "has_diabetes": False,
+            "has_sleep_apnea": False,
+            "has_vision_correction": True,
+            "sedating_medication": False,
+            "cert_days_offset": 18,
+            "resting_systolic": 136,
+            "resting_diastolic": 86,
+            "baseline_glucose_mgdl": 102.0,
+            "checks": [
+                (134, 84, 100.0, 74, 7.0, False, False, False, 4),
+                (144, 91, 104.0, 78, 6.2, False, False, False, 52),
+            ],
+        },
+        "devon.brooks@fleetguard.io": {
+            "has_hypertension": True,
+            "has_diabetes": True,
+            "has_sleep_apnea": False,
+            "has_vision_correction": False,
+            "sedating_medication": False,
+            "cert_days_offset": 120,
+            "resting_systolic": 138,
+            "resting_diastolic": 88,
+            "baseline_glucose_mgdl": 148.0,
+            "checks": [
+                (146, 92, 185.0, 82, 5.6, False, False, False, 6),
+                (136, 86, 142.0, 76, 6.4, False, False, False, 54),
+            ],
+        },
+        "tariq.mansoor@northstarfreight.com": {
+            "has_hypertension": False,
+            "has_diabetes": True,
+            "has_sleep_apnea": True,
+            "has_vision_correction": True,
+            "sedating_medication": True,
+            "cert_days_offset": 90,
+            "resting_systolic": 128,
+            "resting_diastolic": 82,
+            "baseline_glucose_mgdl": 135.0,
+            "checks": [
+                (132, 84, 192.0, 80, 5.4, False, False, False, 10),
+            ],
+        },
+        "chloe.park@openpool.io": {
+            "has_hypertension": False,
+            "has_diabetes": False,
+            "has_sleep_apnea": False,
+            "has_vision_correction": True,
+            "sedating_medication": False,
+            "cert_days_offset": 310,
+            "resting_systolic": 112,
+            "resting_diastolic": 72,
+            "baseline_glucose_mgdl": 90.0,
+            "checks": [
+                (114, 72, 91.0, 64, 8.1, False, False, False, 12),
+            ],
+        },
+    }
+    spec = presets.get(email)
+    if spec is None:
+        return
+
+    today = datetime.now(timezone.utc).date()
+    cert_exp = (today + timedelta(days=int(spec["cert_days_offset"]))).isoformat()
+    existing_prof = conn.execute(
+        "SELECT driver_id FROM driver_medical_profiles WHERE driver_id = ?",
+        (driver_id,),
+    ).fetchone()
+    if existing_prof is None:
+        conn.execute(
+            """
+            INSERT INTO driver_medical_profiles (
+                driver_id, has_hypertension, has_diabetes, has_sleep_apnea,
+                has_vision_correction, sedating_medication, medical_cert_expiry,
+                resting_systolic, resting_diastolic, baseline_glucose_mgdl,
+                driver_notes, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+            """,
+            (
+                driver_id,
+                int(spec["has_hypertension"]),
+                int(spec["has_diabetes"]),
+                int(spec["has_sleep_apnea"]),
+                int(spec["has_vision_correction"]),
+                int(spec["sedating_medication"]),
+                cert_exp,
+                spec["resting_systolic"],
+                spec["resting_diastolic"],
+                spec["baseline_glucose_mgdl"],
+                base_time.isoformat(timespec="milliseconds"),
+            ),
+        )
+
+    existing_chk = conn.execute(
+        "SELECT id FROM pre_shift_health_checks WHERE driver_id = ? LIMIT 1",
+        (driver_id,),
+    ).fetchone()
+    if existing_chk is None:
+        for sys_bp, dia_bp, glu, hr, sleep_h, diz, vis, chest, off_h in spec["checks"]:
+            ev = evaluate_pre_shift_clearance(
+                systolic_bp=sys_bp,
+                diastolic_bp=dia_bp,
+                blood_glucose_mgdl=glu,
+                hours_slept=sleep_h,
+                heart_rate_bpm=hr,
+                symptom_dizziness=diz,
+                symptom_vision_blur=vis,
+                symptom_chest_pain=chest,
+                medical_cert_expiry=cert_exp,
+                has_diabetes=bool(spec["has_diabetes"]),
+                sedating_medication=bool(spec["sedating_medication"]),
+                today=today,
+            )
+            chk_ts = (base_time + timedelta(hours=off_h) - timedelta(minutes=10)).isoformat(
+                timespec="milliseconds"
+            )
+            conn.execute(
+                """
+                INSERT INTO pre_shift_health_checks (
+                    driver_id, session_id, checked_at, systolic_bp, diastolic_bp,
+                    blood_glucose_mgdl, heart_rate_bpm, hours_slept,
+                    symptom_dizziness, symptom_vision_blur, symptom_chest_pain,
+                    clearance_status, clearance_reasons
+                )
+                VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    driver_id,
+                    chk_ts,
+                    sys_bp,
+                    dia_bp,
+                    glu,
+                    hr,
+                    sleep_h,
+                    int(diz),
+                    int(vis),
+                    int(chest),
+                    ev["clearance_status"],
+                    json.dumps(ev["reasons"]),
+                ),
+            )
 
 
 def main() -> None:

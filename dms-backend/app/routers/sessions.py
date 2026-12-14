@@ -94,14 +94,30 @@ def start_session(payload: SessionStartRequest) -> SessionStartResponse:
                     ),
                 )
 
+        if payload.health_check_id is not None:
+            hc = conn.execute(
+                "SELECT id, driver_id, clearance_status, clearance_reasons FROM pre_shift_health_checks WHERE id = ?",
+                (payload.health_check_id,),
+            ).fetchone()
+            if hc is None or int(hc["driver_id"]) != payload.driver_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Pre-shift health check not found for this driver.",
+                )
+            if hc["clearance_status"] == "HOLD":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Medical Hold: {hc['clearance_reasons'] or 'Driver cleared NOT FIT for driving shift.'}",
+                )
+
         conn.execute(
             """
             INSERT INTO sessions (
                 id, driver_id, status, started_at, ended_at,
                 initial_face_verified, initial_cosine_score,
-                total_events, duration_sec, notes
+                total_events, duration_sec, health_check_id, notes
             )
-            VALUES (?, ?, 'ACTIVE', ?, NULL, ?, ?, 0, 0.0, ?)
+            VALUES (?, ?, 'ACTIVE', ?, NULL, ?, ?, 0, 0.0, ?, ?)
             """,
             (
                 session_id,
@@ -109,9 +125,15 @@ def start_session(payload: SessionStartRequest) -> SessionStartResponse:
                 started_at,
                 int(initial_verified),
                 initial_score,
+                payload.health_check_id,
                 payload.notes,
             ),
         )
+        if payload.health_check_id is not None:
+            conn.execute(
+                "UPDATE pre_shift_health_checks SET session_id = ? WHERE id = ?",
+                (session_id, payload.health_check_id),
+            )
 
         if payload.face_embedding is not None and initial_score is not None:
             conn.execute(

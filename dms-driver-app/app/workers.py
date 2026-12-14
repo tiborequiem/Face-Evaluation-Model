@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 from collections import deque
 from datetime import datetime, timezone
 import threading
@@ -48,18 +49,26 @@ def track_qthread(worker: QThread) -> None:
     worker.finished.connect(_release)
 
 
-def wait_for_background_threads(wait_ms: int = 2000) -> None:
+def wait_for_background_threads(wait_ms: int = 4000) -> None:
     """Wait briefly for any still-running background workers before app exit."""
     with _RETIRED_LOCK:
         pending = list(_LIVE_THREADS | set(_RETIRED_THREADS))
     deadline = time.monotonic() + max(0.05, wait_ms / 1000.0)
     for w in pending:
-        remaining = int(max(10, (deadline - time.monotonic()) * 1000))
+        remaining = int(max(50, (deadline - time.monotonic()) * 1000))
         try:
+            if hasattr(w, "stop"):
+                w.stop()  # type: ignore[attr-defined]
             if w.isRunning():
                 w.wait(remaining)
         except Exception:
             pass
+    with _RETIRED_LOCK:
+        _LIVE_THREADS.clear()
+        _RETIRED_THREADS.clear()
+
+
+atexit.register(wait_for_background_threads, 6000)
 
 
 def retire_qthread(worker: Optional[QThread], wait_ms: int = 2500) -> None:
@@ -111,7 +120,11 @@ def open_camera_with_retry(
         if cap is not None:
             cap.release()
         if attempt < retries - 1:
-            time.sleep(delay_sec)
+            if stop_event is not None:
+                if stop_event.wait(delay_sec):
+                    return None
+            else:
+                time.sleep(delay_sec)
     return None
 
 
@@ -137,7 +150,21 @@ def bgr_to_qimage(frame_bgr: np.ndarray) -> QImage:
     return QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
 
 
-class ApiCallWorker(QThread):
+class _TrackedQThread(QThread):
+    """QThread base that tracks started instances until Qt emits finished."""
+
+    def __init__(self, parent: Optional[Any] = None) -> None:
+        super().__init__(parent)
+        self._tracked = False
+
+    def start(self, priority: QThread.Priority = QThread.Priority.InheritPriority) -> None:
+        if not self._tracked:
+            self._tracked = True
+            track_qthread(self)
+        super().start(priority)
+
+
+class ApiCallWorker(_TrackedQThread):
     """Generic background worker executing any blocking API call off the Qt GUI thread."""
 
     completed = Signal(object)
@@ -146,13 +173,6 @@ class ApiCallWorker(QThread):
         super().__init__(parent)
         self._fn = fn
         self._cancelled = threading.Event()
-        self._tracked = False
-
-    def start(self, priority: QThread.Priority = QThread.Priority.InheritPriority) -> None:
-        if not self._tracked:
-            self._tracked = True
-            track_qthread(self)
-        super().start(priority)
 
     def stop(self) -> None:
         self._cancelled.set()
@@ -166,7 +186,7 @@ class ApiCallWorker(QThread):
             self.completed.emit(res)
 
 
-class EnrollmentScanWorker(QThread):
+class EnrollmentScanWorker(_TrackedQThread):
     """Captures 5 valid single-face SFace embeddings from the webcam and averages them."""
 
     frame_ready = Signal(QImage)
@@ -254,7 +274,7 @@ class EnrollmentScanWorker(QThread):
                 cap.release()
 
 
-class ProfilePhotoCaptureWorker(QThread):
+class ProfilePhotoCaptureWorker(_TrackedQThread):
     """Streams live preview frames and captures a clean single-face portrait for driver profile."""
 
     frame_ready = Signal(QImage)
@@ -304,7 +324,7 @@ class ProfilePhotoCaptureWorker(QThread):
                 cap.release()
 
 
-class CheckInCameraWorker(QThread):
+class CheckInCameraWorker(_TrackedQThread):
     """Streams live webcam frames on Check-In, tracks face alignment, and retains distinct recent frames."""
 
     frame_ready = Signal(QImage)
@@ -336,10 +356,14 @@ class CheckInCameraWorker(QThread):
         cap = None
         biometrics: Optional[FaceBiometrics] = None
         try:
+            if self._stop_event.is_set():
+                return
             try:
                 biometrics = FaceBiometrics(auto_download=False)
             except Exception:
                 biometrics = None
+            if self._stop_event.is_set():
+                return
 
             cap = open_camera_with_retry(self.camera_index, 640, 480, stop_event=self._stop_event)
             if self._stop_event.is_set():
@@ -388,7 +412,7 @@ class CheckInCameraWorker(QThread):
                 cap.release()
 
 
-class PreDriveVerifyWorker(QThread):
+class PreDriveVerifyWorker(_TrackedQThread):
     """Extracts 128-D probe embedding and calls POST /api/sessions/start off GUI thread."""
 
     finished_result = Signal(dict)
@@ -399,6 +423,8 @@ class PreDriveVerifyWorker(QThread):
         driver_id: int,
         frame_bgr: Optional[np.ndarray],
         recent_frames: Optional[list[np.ndarray]] = None,
+        health_check_id: Optional[int] = None,
+        health_payload: Optional[dict[str, Any]] = None,
         parent: Optional[Any] = None,
     ) -> None:
         super().__init__(parent)
@@ -406,6 +432,8 @@ class PreDriveVerifyWorker(QThread):
         self.driver_id = driver_id
         self.frame_bgr = frame_bgr
         self.recent_frames = recent_frames or ([frame_bgr] if frame_bgr is not None else [])
+        self.health_check_id = health_check_id
+        self.health_payload = health_payload
         self._stop_event = threading.Event()
 
     def stop(self) -> None:
@@ -441,9 +469,41 @@ class PreDriveVerifyWorker(QThread):
                 )
                 return
             assert probe is not None
+            hc_id = self.health_check_id
+            if hc_id is None and self.health_payload is not None:
+                hc_res = self.api_client.submit_pre_shift_health_check(
+                    self.driver_id,
+                    **self.health_payload,
+                )
+                if not hc_res.get("ok") or not isinstance(hc_res.get("data"), dict):
+                    if not self._stop_event.is_set():
+                        self.finished_result.emit(
+                            {
+                                "ok": False,
+                                "status": hc_res.get("status", 0),
+                                "message": hc_res.get("message") or "Pre-shift health evaluation failed.",
+                            }
+                        )
+                    return
+                hc_data = hc_res["data"]
+                hc_id = int(hc_data["id"])
+                if hc_data.get("clearance_status") == "HOLD":
+                    reasons = "; ".join(hc_data.get("clearance_reasons") or [])
+                    if not self._stop_event.is_set():
+                        self.finished_result.emit(
+                            {
+                                "ok": False,
+                                "status": 403,
+                                "health_check": hc_data,
+                                "message": f"Medical Hold: {reasons or 'Driver vitals outside safe threshold.'}",
+                            }
+                        )
+                    return
+
             res = self.api_client.start_session(
                 driver_id=self.driver_id,
                 face_embedding=probe,
+                health_check_id=hc_id,
             )
             if not self._stop_event.is_set():
                 self.finished_result.emit(res)
@@ -452,7 +512,7 @@ class PreDriveVerifyWorker(QThread):
                 self.finished_result.emit({"ok": False, "status": 0, "message": f"Verification error: {exc}"})
 
 
-class DriveCameraWorker(QThread):
+class DriveCameraWorker(_TrackedQThread):
     """Runs webcam capture + existing src/ DMS evaluator off the Qt GUI thread."""
 
     camera_ready = Signal()
@@ -505,7 +565,11 @@ class DriveCameraWorker(QThread):
         cap = None
         evaluator: Optional[ExistingDMSEvaluator] = None
         try:
+            if self._stop_event.is_set():
+                return
             evaluator = ExistingDMSEvaluator(enable_yolo=True)
+            if self._stop_event.is_set():
+                return
             cap = open_camera_with_retry(self.camera_index, 640, 480, stop_event=self._stop_event)
             if self._stop_event.is_set():
                 return
@@ -561,7 +625,7 @@ class DriveCameraWorker(QThread):
                 cap.release()
 
 
-class IdentityCheckWorker(QThread):
+class IdentityCheckWorker(_TrackedQThread):
     """Non-blocking 30-second background SFace identity verification worker."""
 
     countdown_tick = Signal(int)
@@ -675,7 +739,7 @@ class IdentityCheckWorker(QThread):
             remaining = self.interval_sec
 
 
-class TelemetryBatchWorker(QThread):
+class TelemetryBatchWorker(_TrackedQThread):
     """Thread-safe queue flushing telemetry batches to FastAPI every 3 seconds."""
 
     flush_status = Signal(int, str)  # (total_uploaded, error_or_empty)

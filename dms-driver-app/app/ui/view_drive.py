@@ -400,21 +400,22 @@ class DriveView(QWidget):
         sim_grid.setSpacing(6)
         self._sim_buttons: dict[Optional[str], QPushButton] = {}
         sim_specs = [
-            ("Phone", "Using Phone", 0, 0),
-            ("Eating", "Eating", 0, 1),
-            ("Drinking", "Drinking", 0, 2),
-            ("Drowsy", "Drowsy", 1, 0),
-            ("Distracted", "Distracted", 1, 1),
-            ("Clear", None, 1, 2),
+            ("Phone", "Using Phone", 0, 0, 1),
+            ("Eating", "Eating", 0, 1, 1),
+            ("Drinking", "Drinking", 0, 2, 1),
+            ("Drowsy", "Drowsy", 1, 0, 1),
+            ("Distracted", "Distracted", 1, 1, 1),
+            ("Med Slump", "Incapacitation", 1, 2, 1),
+            ("Clear All", None, 2, 0, 3),
         ]
-        for label, beh, r, c in sim_specs:
+        for label, beh, r, c, cspan in sim_specs:
             btn = QPushButton(label)
             btn.setObjectName("SimBtn")
             if beh is not None:
                 btn.setCheckable(True)
             btn.clicked.connect(lambda _=False, b=beh: self._trigger_sim(b))
             self._sim_buttons[beh] = btn
-            sim_grid.addWidget(btn, r, c)
+            sim_grid.addWidget(btn, r, c, 1, cspan)
         sim_layout.addLayout(sim_grid)
         right_col.addWidget(sim_card)
         right_col.addStretch(1)
@@ -510,7 +511,7 @@ class DriveView(QWidget):
         self._set_id_badge("PRE-DRIVE VERIFIED", "ok")
         self._apply_banner_style("Calibrating")
 
-        cam_worker = DriveCameraWorker(camera_index=self._camera_index, parent=self)
+        cam_worker = DriveCameraWorker(camera_index=self._camera_index, parent=None)
         cam_worker.set_show_landmarks(self.chk_landmarks.isChecked())
         cam_worker.set_show_camera(self.chk_camera.isChecked())
         cam_worker.frame_ready.connect(self._on_frame)
@@ -525,7 +526,7 @@ class DriveView(QWidget):
             api_client=self.api_client,
             session_id=self._session_id,
             gps_provider=self._gps_provider,
-            parent=self,
+            parent=None,
         )
         batch_worker.flush_status.connect(self._on_flush_status)
         self._batch_worker = batch_worker
@@ -535,7 +536,7 @@ class DriveView(QWidget):
             session_id=self._session_id,
             get_frame_fn=cam_worker.get_latest_raw_frame,
             interval_sec=IDENTITY_CHECK_INTERVAL_SEC,
-            parent=self,
+            parent=None,
         )
         id_worker.countdown_tick.connect(
             lambda sec: self.id_countdown_lbl.setText(f"Next: {sec}s")

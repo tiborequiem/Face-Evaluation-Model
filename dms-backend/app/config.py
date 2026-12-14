@@ -38,6 +38,7 @@ BEHAVIOR_LEVELS = (
     "Drinking",
     "No Driver",
     "Possible Child",
+    "Incapacitation",
     "Calibrating",
 )
 
@@ -48,6 +49,7 @@ RISKY_BEHAVIORS = (
     "Eating",
     "Drinking",
     "No Driver",
+    "Incapacitation",
 )
 
 BEHAVIOR_ALIASES: dict[str, str] = {
@@ -70,6 +72,10 @@ BEHAVIOR_ALIASES: dict[str, str] = {
     "no_driver": "No Driver",
     "possible child": "Possible Child",
     "possible_child": "Possible Child",
+    "incapacitation": "Incapacitation",
+    "medical emergency": "Incapacitation",
+    "medical_emergency": "Incapacitation",
+    "slump": "Incapacitation",
     "calibrating": "Calibrating",
 }
 
@@ -110,6 +116,12 @@ VIOLATION_SPECS: dict[str, dict[str, object]] = {
         "severity": "Critical",
         "ep_penalty": 3.5,
         "sec_penalty": 0.30,
+    },
+    "Incapacitation": {
+        "title": "Acute Medical / Unresponsive Slump",
+        "severity": "Critical",
+        "ep_penalty": 5.0,
+        "sec_penalty": 0.45,
     },
     "Possible Child": {
         "title": "Secondary Small Occupant Advisory",

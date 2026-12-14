@@ -35,7 +35,8 @@ BEHAVIOR_LEVELS <- c(
   "Distracted",
   "Using Phone",
   "Eating",
-  "Drinking"
+  "Drinking",
+  "Incapacitation"
 )
 
 RISKY_BEHAVIORS <- c(
@@ -43,7 +44,8 @@ RISKY_BEHAVIORS <- c(
   "Distracted",
   "Using Phone",
   "Eating",
-  "Drinking"
+  "Drinking",
+  "Incapacitation"
 )
 
 UNSAFE_ACTION_BEHAVIORS <- c(
@@ -53,12 +55,13 @@ UNSAFE_ACTION_BEHAVIORS <- c(
 )
 
 BEHAVIOR_COLORS <- c(
-  "Normal"      = "#15803D",
-  "Drowsy"      = "#DC2626",
-  "Distracted"  = "#D97706",
-  "Using Phone" = "#EA580C",
-  "Eating"      = "#2563EB",
-  "Drinking"    = "#0F766E"
+  "Normal"         = "#15803D",
+  "Drowsy"         = "#DC2626",
+  "Distracted"     = "#D97706",
+  "Using Phone"    = "#EA580C",
+  "Eating"         = "#2563EB",
+  "Drinking"       = "#0F766E",
+  "Incapacitation" = "#B91C1C"
 )
 
 IDENTITY_COLORS <- c(
@@ -108,6 +111,12 @@ VIOLATION_SPECS <- list(
     severity    = "Critical",
     ep_penalty  = 3.5,
     sec_penalty = 0.30
+  ),
+  "Incapacitation" = list(
+    title       = "Acute Medical / Unresponsive Slump",
+    severity    = "Critical",
+    ep_penalty  = 5.0,
+    sec_penalty = 0.45
   ),
   "Possible Child" = list(
     title       = "Secondary Small Occupant Advisory",

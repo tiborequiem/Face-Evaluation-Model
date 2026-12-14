@@ -274,6 +274,14 @@ server <- function(input, output, session) {
     api_get_driver_events(drv_id, min_confidence = 0.0, user_id = u$id)
   })
 
+  driver_medical_res <- shiny::reactive({
+    u <- auth_user()
+    drv_id <- selected_driver_id()
+    shiny::req(!is.null(u), !is.null(drv_id))
+    summary_tick()
+    api_get_driver_medical(drv_id, user_id = u$id)
+  })
+
   output$driver_api_error <- shiny::renderUI({
     s_res <- driver_summary_res()
     e_res <- driver_events_res()
@@ -401,6 +409,7 @@ server <- function(input, output, session) {
     "driver_profile",
     auth_user = auth_user,
     driver_summary_res = driver_summary_res,
+    driver_medical_res = driver_medical_res,
     on_back = function() {
       driver_view_mode("profile")
       selected_driver_id(NULL)

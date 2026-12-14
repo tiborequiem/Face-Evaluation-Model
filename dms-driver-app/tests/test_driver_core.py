@@ -470,7 +470,7 @@ def test_dms_engine_simulated_violations() -> None:
     engine = DMSEngine(enable_yolo=False)
     try:
         blank = np.zeros((480, 640, 3), dtype=np.uint8)
-        for beh in ("Eating", "Using Phone", "Drinking", "Drowsy", "Distracted"):
+        for beh in ("Eating", "Using Phone", "Drinking", "Drowsy", "Distracted", "Incapacitation"):
             _, tel = engine.process_frame(
                 blank, timestamp_ms=200, show_landmarks=False, simulated_behavior=beh
             )
@@ -479,8 +479,66 @@ def test_dms_engine_simulated_violations() -> None:
             assert "ear_threshold" in tel
             assert "subtle_fatigue" in tel
             assert "phone_at_ear" in tel
+            assert tel["medical_emergency"] is (beh == "Incapacitation")
     finally:
         engine.close()
+
+
+def test_medical_profile_and_pre_shift_vitals_client(live_backend_url: str) -> None:
+    from datetime import date, timedelta
+
+    client = DriverApiClient(base_url=live_backend_url)
+    emb = _make_unit_vector(88)
+    signup_res = client.signup_driver(
+        email="vitals.driver@fleet.io",
+        password="DriverPass123!",
+        full_name="Vitals Driver",
+        license_number="CDL-VIT-1",
+        years_experience=3,
+        face_embedding=emb,
+    )
+    assert signup_res["ok"] is True
+    did = int(signup_res["data"]["id"])
+
+    exp_date = (date.today() + timedelta(days=90)).isoformat()
+    prof_save = client.update_medical_profile(
+        did,
+        has_hypertension=True,
+        has_diabetes=True,
+        medical_cert_expiry=exp_date,
+        resting_systolic=128,
+        resting_diastolic=82,
+        baseline_glucose_mgdl=115.0,
+        driver_notes="Private diet note",
+    )
+    assert prof_save["ok"] is True
+    assert prof_save["data"]["has_diabetes"] is True
+
+    hold_res = client.submit_pre_shift_health_check(
+        did,
+        systolic_bp=188,
+        diastolic_bp=124,
+        blood_glucose_mgdl=62.0,
+        hours_slept=7.0,
+        heart_rate_bpm=92,
+    )
+    assert hold_res["ok"] is True
+    assert hold_res["data"]["clearance_status"] == "HOLD"
+    assert client.start_session(did, face_embedding=emb, health_check_id=hold_res["data"]["id"])["ok"] is False
+
+    fit_res = client.submit_pre_shift_health_check(
+        did,
+        systolic_bp=118,
+        diastolic_bp=76,
+        blood_glucose_mgdl=98.0,
+        hours_slept=7.5,
+        heart_rate_bpm=68,
+    )
+    assert fit_res["ok"] is True
+    assert fit_res["data"]["clearance_status"] == "FIT"
+    ok_sess = client.start_session(did, face_embedding=emb, health_check_id=fit_res["data"]["id"])
+    assert ok_sess["ok"] is True
+    assert client.list_driver_health_checks(did)["ok"] is True
 
 
 def test_pyside6_mainwindow_clean_launch_and_close(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -521,6 +579,31 @@ def test_pyside6_mainwindow_clean_launch_and_close(monkeypatch: pytest.MonkeyPat
         {"ok": False, "message": "Stillness check failed: static/frozen image detected."}
     )
     assert "static/frozen image" in win.checkin_view.error_label.text()
+
+    # Test CheckInView pre-shift Medical Hold gating
+    win.checkin_view._on_health_check_evaluated(
+        {
+            "ok": True,
+            "data": {
+                "id": 99,
+                "clearance_status": "HOLD",
+                "clearance_reasons": ["Hypertensive crisis reading (185/122 mmHg >= 180/120)."],
+            },
+        }
+    )
+    win.checkin_view._handle_verify_and_start()
+    assert "Medical Hold" in win.checkin_view.error_label.text()
+    win.checkin_view._on_health_check_evaluated(
+        {
+            "ok": True,
+            "data": {
+                "id": 100,
+                "clearance_status": "FIT",
+                "clearance_reasons": ["All vitals within safe range."],
+            },
+        }
+    )
+    assert win.checkin_view._health_clearance_status == "FIT"
 
     # Test DriveView telemetry, calibrated EAR sync, and receipt modal
     win.drive_view.start_session(driver, {"session_id": "sess_ui_1", "initial_cosine_similarity": 0.91})

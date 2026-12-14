@@ -102,6 +102,7 @@ class ExistingDMSEvaluator:
         self.last_ear_call: tuple[bool, float] = (False, 0.0)
         self.last_person_seen = -1e9
         self.last_timestamp_ms = -1
+        self._incap_since: Optional[float] = None
 
     def reset(self, now: Optional[float] = None) -> None:
         ts = now if now is not None else time.monotonic()
@@ -118,6 +119,7 @@ class ExistingDMSEvaluator:
         self.smoothed_obj = (None, 0.0)
         self.last_ear_call = (False, 0.0)
         self.last_person_seen = -1e9
+        self._incap_since = None
 
     def process_frame(
         self,
@@ -233,7 +235,14 @@ class ExistingDMSEvaluator:
             distracted = self.distraction.update(now, relative, person_detected=person_present)
 
         # Deterministic simulation overrides for testing alerts & telemetry
-        sim_active = simulated_behavior in ("Using Phone", "Eating", "Drinking", "Drowsy", "Distracted")
+        sim_active = simulated_behavior in (
+            "Using Phone",
+            "Eating",
+            "Drinking",
+            "Drowsy",
+            "Distracted",
+            "Incapacitation",
+        )
         if simulated_behavior == "Drowsy":
             drowsy = True
         elif simulated_behavior == "Distracted":
@@ -242,6 +251,27 @@ class ExistingDMSEvaluator:
             # Ensure clicking the demo button doesn't mask the simulated action with Distracted/Drowsy
             drowsy = False
             distracted = False
+
+        # Mid-drive acute incapacitation / medical slump check (forward slump + closed eyes or prolonged closure)
+        slump_pitch = relative[0] >= 20.0 if relative is not None else False
+        prolonged_unresponsive = (
+            self.calibration.ready
+            and landmarks is not None
+            and (
+                (drowsy and slump_pitch)
+                or self.closed_frames >= max(45, DROWSY_CONSECUTIVE_FRAMES * 3)
+            )
+        )
+        if prolonged_unresponsive:
+            if self._incap_since is None:
+                self._incap_since = now
+            incapacitated = (now - self._incap_since) >= 2.2
+        else:
+            self._incap_since = None
+            incapacitated = False
+
+        if simulated_behavior == "Incapacitation":
+            incapacitated = True
 
         if show_landmarks:
             for (x1, y1, x2, y2), label, bgr in obj_boxes:
@@ -280,6 +310,12 @@ class ExistingDMSEvaluator:
             turn_direction=self.distraction.last_direction,
             phone_at_ear=ear_call_active,
         )
+        if incapacitated:
+            state = "Incapacitation"
+            conf = max(float(conf), 0.96)
+            alert_on = True
+            viol_title = "EMERGENCY: MEDICAL / INCAPACITATION"
+            viol_subtitle = "Unresponsive slump or blackout risk detected - pull over safely!"
 
         shown_pose = relative if relative is not None else angles
         head_pose_label = classify_head_pose_label(shown_pose)
@@ -313,6 +349,7 @@ class ExistingDMSEvaluator:
             "liveness_status": liveness_info["status"],
             "stillness_alert": bool(liveness_info["is_still"]),
             "liveness_span_sec": liveness_info["span_sec"],
+            "medical_emergency": bool(incapacitated),
         }
         return annotated, telemetry
 

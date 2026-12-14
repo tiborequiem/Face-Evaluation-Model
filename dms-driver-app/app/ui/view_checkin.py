@@ -4,17 +4,21 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QLocale, Qt, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -163,8 +167,12 @@ class CheckInView(QWidget):
         self._cam_worker: Optional[CheckInCameraWorker] = None
         self._verify_worker: Optional[PreDriveVerifyWorker] = None
         self._probe_worker: Optional[ApiCallWorker] = None
+        self._med_worker: Optional[ApiCallWorker] = None
         self._camera_index = 0
         self._has_live_frame = False
+        self._last_health_check_id: Optional[int] = None
+        self._health_clearance_status: str = "PENDING"
+        self._health_hold_reason: str = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -231,8 +239,8 @@ class CheckInView(QWidget):
 
         card = QFrame()
         card.setObjectName("Card")
-        card.setMaximumWidth(860)
-        card.setMinimumWidth(680)
+        card.setMaximumWidth(960)
+        card.setMinimumWidth(720)
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(24, 22, 24, 22)
         card_layout.setSpacing(14)
@@ -328,6 +336,101 @@ class CheckInView(QWidget):
         ):
             info_layout.addWidget(lbl)
 
+        # Pre-Shift Wellness & Vitals Check-In
+        med_hdr_row = QHBoxLayout()
+        med_hdr = QLabel("PRE-SHIFT VITALS & MEDICAL GATE")
+        med_hdr.setObjectName("SectionHeading")
+        self.health_status_badge = QLabel("VITALS PENDING")
+        self.health_status_badge.setObjectName("StatusBadgeWarn")
+        med_hdr_row.addWidget(med_hdr)
+        med_hdr_row.addStretch(1)
+        med_hdr_row.addWidget(self.health_status_badge)
+        info_layout.addLayout(med_hdr_row)
+
+        c_loc = QLocale.c()
+        med_grid = QGridLayout()
+        med_grid.setHorizontalSpacing(8)
+        med_grid.setVerticalSpacing(5)
+
+        lbl_sys = QLabel("BP SYS")
+        lbl_sys.setObjectName("FieldLabel")
+        self.sys_bp_spin = QSpinBox()
+        self.sys_bp_spin.setLocale(c_loc)
+        self.sys_bp_spin.setRange(60, 260)
+        self.sys_bp_spin.setValue(118)
+        self.sys_bp_spin.valueChanged.connect(self._mark_health_dirty)
+
+        lbl_dia = QLabel("BP DIA")
+        lbl_dia.setObjectName("FieldLabel")
+        self.dia_bp_spin = QSpinBox()
+        self.dia_bp_spin.setLocale(c_loc)
+        self.dia_bp_spin.setRange(40, 160)
+        self.dia_bp_spin.setValue(76)
+        self.dia_bp_spin.valueChanged.connect(self._mark_health_dirty)
+
+        lbl_glu = QLabel("GLUCOSE mg/dL")
+        lbl_glu.setObjectName("FieldLabel")
+        self.glucose_spin = QDoubleSpinBox()
+        self.glucose_spin.setLocale(c_loc)
+        self.glucose_spin.setRange(0.0, 600.0)
+        self.glucose_spin.setDecimals(0)
+        self.glucose_spin.setSpecialValueText("Skip")
+        self.glucose_spin.setValue(95.0)
+        self.glucose_spin.valueChanged.connect(self._mark_health_dirty)
+
+        lbl_slp = QLabel("SLEEP (HRS)")
+        lbl_slp.setObjectName("FieldLabel")
+        self.sleep_spin = QDoubleSpinBox()
+        self.sleep_spin.setLocale(c_loc)
+        self.sleep_spin.setRange(0.0, 24.0)
+        self.sleep_spin.setDecimals(1)
+        self.sleep_spin.setSingleStep(0.5)
+        self.sleep_spin.setValue(7.5)
+        self.sleep_spin.valueChanged.connect(self._mark_health_dirty)
+
+        lbl_hr = QLabel("PULSE (BPM)")
+        lbl_hr.setObjectName("FieldLabel")
+        self.hr_spin = QSpinBox()
+        self.hr_spin.setLocale(c_loc)
+        self.hr_spin.setRange(0, 220)
+        self.hr_spin.setSpecialValueText("Skip")
+        self.hr_spin.setValue(72)
+        self.hr_spin.valueChanged.connect(self._mark_health_dirty)
+
+        med_grid.addWidget(lbl_sys, 0, 0)
+        med_grid.addWidget(lbl_dia, 0, 1)
+        med_grid.addWidget(lbl_glu, 0, 2)
+        med_grid.addWidget(self.sys_bp_spin, 1, 0)
+        med_grid.addWidget(self.dia_bp_spin, 1, 1)
+        med_grid.addWidget(self.glucose_spin, 1, 2)
+        med_grid.addWidget(lbl_slp, 2, 0)
+        med_grid.addWidget(lbl_hr, 2, 1)
+        med_grid.addWidget(self.sleep_spin, 3, 0)
+        med_grid.addWidget(self.hr_spin, 3, 1)
+        info_layout.addLayout(med_grid)
+
+        sym_row = QHBoxLayout()
+        sym_row.setSpacing(8)
+        self.sym_dizzy_chk = QCheckBox("Dizzy")
+        self.sym_vision_chk = QCheckBox("Blur Vision")
+        self.sym_chest_chk = QCheckBox("Chest Pain")
+        for cb in (self.sym_dizzy_chk, self.sym_vision_chk, self.sym_chest_chk):
+            cb.toggled.connect(self._mark_health_dirty)
+            sym_row.addWidget(cb)
+        info_layout.addLayout(sym_row)
+
+        hc_btn_row = QHBoxLayout()
+        self.submit_health_btn = QPushButton("Check Vitals Clearance")
+        self.submit_health_btn.setObjectName("SimBtn")
+        self.submit_health_btn.clicked.connect(self._handle_submit_health_check)
+        hc_btn_row.addWidget(self.submit_health_btn, stretch=1)
+        info_layout.addLayout(hc_btn_row)
+
+        self.health_feedback_lbl = QLabel("Enter resting BP, glucose & sleep before starting.")
+        self.health_feedback_lbl.setObjectName("MonoSmall")
+        self.health_feedback_lbl.setWordWrap(True)
+        info_layout.addWidget(self.health_feedback_lbl)
+
         info_layout.addStretch(1)
 
         self.retry_cam_btn = QPushButton("Restart Camera")
@@ -363,8 +466,121 @@ class CheckInView(QWidget):
 
     def set_driver(self, driver: dict[str, Any]) -> None:
         self._apply_driver_header(driver)
+        self._last_health_check_id = None
+        self._health_clearance_status = "PENDING"
+        self._health_hold_reason = ""
+        self._set_health_badge("VITALS PENDING", "warn")
         self._clear_error()
+        self._load_driver_medical_defaults()
         self.start_camera()
+
+    def _mark_health_dirty(self) -> None:
+        self._last_health_check_id = None
+        if self._health_clearance_status != "PENDING":
+            self._health_clearance_status = "PENDING"
+            self._health_hold_reason = ""
+            self._set_health_badge("RE-CHECK NEEDED", "warn")
+
+    def _set_health_badge(self, text: str, level: str) -> None:
+        name_map = {
+            "ok": "StatusBadgeOk",
+            "warn": "StatusBadgeWarn",
+            "alert": "StatusBadgeAlert",
+        }
+        self.health_status_badge.setObjectName(name_map.get(level, "StatusBadgeWarn"))
+        self.health_status_badge.style().unpolish(self.health_status_badge)
+        self.health_status_badge.style().polish(self.health_status_badge)
+        self.health_status_badge.setText(text)
+
+    def _collect_health_payload(self) -> dict[str, Any]:
+        glu_val = float(self.glucose_spin.value())
+        hr_val = int(self.hr_spin.value())
+        return {
+            "systolic_bp": int(self.sys_bp_spin.value()),
+            "diastolic_bp": int(self.dia_bp_spin.value()),
+            "hours_slept": float(self.sleep_spin.value()),
+            "blood_glucose_mgdl": glu_val if glu_val >= 20.0 else None,
+            "heart_rate_bpm": hr_val if hr_val >= 35 else None,
+            "symptom_dizziness": self.sym_dizzy_chk.isChecked(),
+            "symptom_vision_blur": self.sym_vision_chk.isChecked(),
+            "symptom_chest_pain": self.sym_chest_chk.isChecked(),
+        }
+
+    def _load_driver_medical_defaults(self) -> None:
+        if self._driver is None:
+            return
+        uid = int(self._driver["id"])
+        retire_qthread(self._med_worker, 400)
+        worker = ApiCallWorker(
+            lambda: self.api_client.get_medical_profile(uid), parent=None
+        )
+        worker.completed.connect(self._on_medical_defaults_loaded)
+        self._med_worker = worker
+        worker.start()
+
+    def _on_medical_defaults_loaded(self, res: dict[str, Any]) -> None:
+        if not res.get("ok") or not isinstance(res.get("data"), dict):
+            return
+        m = res["data"]
+        if m.get("resting_systolic"):
+            self.sys_bp_spin.blockSignals(True)
+            self.sys_bp_spin.setValue(int(m["resting_systolic"]))
+            self.sys_bp_spin.blockSignals(False)
+        if m.get("resting_diastolic"):
+            self.dia_bp_spin.blockSignals(True)
+            self.dia_bp_spin.setValue(int(m["resting_diastolic"]))
+            self.dia_bp_spin.blockSignals(False)
+        if m.get("baseline_glucose_mgdl"):
+            self.glucose_spin.blockSignals(True)
+            self.glucose_spin.setValue(float(m["baseline_glucose_mgdl"]))
+            self.glucose_spin.blockSignals(False)
+        conds = m.get("monitored_conditions") or []
+        if conds:
+            self.health_feedback_lbl.setText(f"Monitored profile: {', '.join(conds)}")
+
+    def _handle_submit_health_check(self) -> None:
+        if self._driver is None:
+            return
+        self._clear_error()
+        payload = self._collect_health_payload()
+        if payload["diastolic_bp"] >= payload["systolic_bp"]:
+            self._show_error("Diastolic BP must be lower than Systolic BP.")
+            return
+        uid = int(self._driver["id"])
+        self.submit_health_btn.setEnabled(False)
+        self.submit_health_btn.setText("Evaluating Vitals...")
+        retire_qthread(self._med_worker, 400)
+        worker = ApiCallWorker(
+            lambda: self.api_client.submit_pre_shift_health_check(uid, **payload),
+            parent=None,
+        )
+        worker.completed.connect(self._on_health_check_evaluated)
+        self._med_worker = worker
+        worker.start()
+
+    def _on_health_check_evaluated(self, res: dict[str, Any]) -> None:
+        self.submit_health_btn.setEnabled(True)
+        self.submit_health_btn.setText("Check Vitals Clearance")
+        if not res.get("ok") or not isinstance(res.get("data"), dict):
+            self._show_error(res.get("message") or "Could not evaluate health check.")
+            return
+        hc = res["data"]
+        self._last_health_check_id = int(hc["id"])
+        status_str = str(hc.get("clearance_status") or "FIT")
+        self._health_clearance_status = status_str
+        reasons = hc.get("clearance_reasons") or []
+        summary_msg = "; ".join(str(r) for r in reasons)
+        self.health_feedback_lbl.setText(summary_msg or f"Clearance: {status_str}")
+        if status_str == "HOLD":
+            self._health_hold_reason = summary_msg or "Driver vitals outside safe threshold."
+            self._set_health_badge("MEDICAL HOLD", "alert")
+            self._show_error(f"Medical Hold: {self._health_hold_reason}")
+        elif status_str == "CAUTION":
+            self._health_hold_reason = ""
+            self._set_health_badge("CAUTION // ADVISORY", "warn")
+        else:
+            self._health_hold_reason = ""
+            self._set_health_badge("FIT FOR SHIFT", "ok")
 
     def _apply_driver_header(self, driver: dict[str, Any]) -> None:
         self._driver = driver
@@ -469,7 +685,7 @@ class CheckInView(QWidget):
         self.preview.setText("Initializing camera...")
         self._set_face_badge("INITIALIZING CAMERA...", "warn", scanning=True)
 
-        worker = CheckInCameraWorker(camera_index=self._camera_index, parent=self)
+        worker = CheckInCameraWorker(camera_index=self._camera_index, parent=None)
         worker.frame_ready.connect(self._on_frame)
         worker.face_status_changed.connect(self._on_face_status)
         worker.error_occurred.connect(self._on_camera_error)
@@ -525,6 +741,16 @@ class CheckInView(QWidget):
         if self._driver is None:
             return
         self._clear_error()
+        if self._health_clearance_status == "HOLD":
+            self._show_error(
+                f"Medical Hold active: {self._health_hold_reason or 'Resolve vitals before driving.'}"
+            )
+            return
+        health_payload = self._collect_health_payload()
+        if health_payload["diastolic_bp"] >= health_payload["systolic_bp"]:
+            self._show_error("Diastolic BP must be lower than Systolic BP.")
+            return
+
         frame = self._cam_worker.get_latest_frame() if self._cam_worker is not None else None
         recent_frames = self._cam_worker.get_recent_frames() if self._cam_worker is not None else []
         self.verify_btn.setEnabled(False)
@@ -537,7 +763,9 @@ class CheckInView(QWidget):
             driver_id=int(self._driver["id"]),
             frame_bgr=frame,
             recent_frames=recent_frames,
-            parent=self,
+            health_check_id=self._last_health_check_id,
+            health_payload=None if self._last_health_check_id is not None else health_payload,
+            parent=None,
         )
         worker.finished_result.connect(self._on_verify_finished)
         self._verify_worker = worker
@@ -552,6 +780,9 @@ class CheckInView(QWidget):
 
         if self._driver is None:
             return
+
+        if isinstance(res.get("health_check"), dict):
+            self._on_health_check_evaluated({"ok": True, "data": res["health_check"]})
 
         if not res.get("ok") or not res.get("data"):
             msg = str(res.get("message") or "Pre-drive identity verification failed.")
@@ -569,6 +800,9 @@ class CheckInView(QWidget):
 
     def stop_workers(self) -> None:
         self.scan_overlay.stop()
+        if self._med_worker is not None:
+            retire_qthread(self._med_worker, 800)
+            self._med_worker = None
         if self._probe_worker is not None:
             retire_qthread(self._probe_worker, 500)
             self._probe_worker = None

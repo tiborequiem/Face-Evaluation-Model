@@ -11,7 +11,9 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, 
 
 from app.database import get_connection
 from app.relations import (
+    build_employer_medical_summary,
     fetch_driver_employers_map,
+    fetch_medical_snapshots,
     link_driver_employer,
     unlink_driver_employer,
 )
@@ -20,6 +22,7 @@ from app.schemas import (
     CompletedIdentityChecksResponse,
     DriverDirectoryItem,
     DriverSummaryResponse,
+    EmployerMedicalSummaryOut,
     EmployerSummary,
     IdentityCheckResponse,
     IdentitySummaryOut,
@@ -77,6 +80,7 @@ def _build_driver_directory_item(
     d_sessions: list[sqlite3.Row],
     d_events: list[sqlite3.Row],
     d_checks: list[sqlite3.Row],
+    med_snapshot: Optional[dict[str, object]] = None,
 ) -> DriverDirectoryItem:
     if d_sessions:
         safety = compute_safety_metrics(d_events)
@@ -115,6 +119,22 @@ def _build_driver_directory_item(
         primary_emp_id = drv_employers[0].id
         primary_emp_name = drv_employers[0].company_name or drv_employers[0].full_name
 
+    incap_count = sum(
+        1 for ev in d_events if str(ev["behavior"]) == "Incapacitation"
+    )
+    med_snap = med_snapshot or {}
+    latest_hc = med_snap.get("latest_check")
+    latest_bp = (
+        f"{int(latest_hc['systolic_bp'])}/{int(latest_hc['diastolic_bp'])}"
+        if latest_hc is not None
+        else None
+    )
+    latest_glu = (
+        float(latest_hc["blood_glucose_mgdl"])
+        if latest_hc is not None and latest_hc["blood_glucose_mgdl"] is not None
+        else None
+    )
+
     profile_img = drv["profile_image"]
     return DriverDirectoryItem(
         driver_id=int(drv["id"]),
@@ -139,6 +159,13 @@ def _build_driver_directory_item(
         identity_mismatches=id_mismatches,
         top_violation=top_viol,
         last_completed_at=last_completed,
+        medical_status=str(med_snap.get("medical_status", "UNRECORDED")),  # type: ignore[arg-type]
+        medical_cert_expiry=med_snap.get("medical_cert_expiry"),  # type: ignore[arg-type]
+        medical_cert_days_remaining=med_snap.get("medical_cert_days_remaining"),  # type: ignore[arg-type]
+        monitored_conditions=list(med_snap.get("monitored_conditions", [])),  # type: ignore[arg-type]
+        latest_bp=latest_bp,
+        latest_glucose_mgdl=latest_glu,
+        incapacitation_alerts=incap_count,
     )
 
 
@@ -204,6 +231,7 @@ def list_drivers(
 
         driver_ids = [int(r["id"]) for r in driver_rows]
         employers_by_driver = fetch_driver_employers_map(conn, driver_ids)
+        med_by_driver = fetch_medical_snapshots(conn, driver_ids)
 
         completed_sessions = conn.execute(
             """
@@ -291,6 +319,7 @@ def list_drivers(
             sessions_by_driver.get(d_id, []),
             events_by_driver.get(d_id, []),
             checks_by_driver.get(d_id, []),
+            med_snapshot=med_by_driver.get(d_id),
         )
 
         if grade_filter and item.grade != grade_filter:
@@ -375,6 +404,7 @@ def get_driver_summary(driver_id: int) -> DriverSummaryResponse:
     with get_connection() as conn:
         drv = _require_driver(conn, driver_id)
         drv_employers = fetch_driver_employers_map(conn, [driver_id]).get(driver_id, [])
+        med_snap = fetch_medical_snapshots(conn, [driver_id]).get(driver_id)
 
         d_sessions = conn.execute(
             """
@@ -460,7 +490,7 @@ def get_driver_summary(driver_id: int) -> DriverSummaryResponse:
         )
 
     driver_item = _build_driver_directory_item(
-        drv, drv_employers, d_sessions, d_events, d_checks
+        drv, drv_employers, d_sessions, d_events, d_checks, med_snapshot=med_snap
     )
 
     breakdown_items = (
@@ -492,6 +522,32 @@ def get_driver_summary(driver_id: int) -> DriverSummaryResponse:
         completed_sessions=session_items,
         identity_checks=check_items,
     )
+
+
+@router.get(
+    "/drivers/{driver_id}/medical",
+    response_model=EmployerMedicalSummaryOut,
+    dependencies=[Depends(_verify_employer_role)],
+)
+def get_driver_medical_evaluation(
+    driver_id: int, limit: int = Query(default=20, ge=1, le=100)
+) -> EmployerMedicalSummaryOut:
+    """Return employer-safe medical clearance, vitals trend, and completed incapacitation count."""
+    with get_connection() as conn:
+        _require_driver(conn, driver_id)
+        incap_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM telemetry_events e
+            INNER JOIN sessions s ON s.id = e.session_id
+            WHERE e.driver_id = ? AND s.status = 'COMPLETED' AND e.behavior = 'Incapacitation'
+            """,
+            (driver_id,),
+        ).fetchone()
+        incap_count = int(incap_row["cnt"]) if incap_row is not None else 0
+        return build_employer_medical_summary(
+            conn, driver_id, incapacitation_alerts=incap_count, limit=limit
+        )
 
 
 @router.get(

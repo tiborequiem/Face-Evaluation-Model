@@ -40,7 +40,8 @@ mod_profile_ui <- function(id) {
     ),
 
     shiny::uiOutput(ns("profile_error_banner")),
-    shiny::uiOutput(ns("profile_card_body"))
+    shiny::uiOutput(ns("profile_card_body")),
+    shiny::uiOutput(ns("medical_eval_body"))
   )
 }
 
@@ -48,6 +49,7 @@ mod_profile_server <- function(
     id,
     auth_user,
     driver_summary_res,
+    driver_medical_res,
     on_back,
     on_open_analytics,
     on_open_sessions,
@@ -235,6 +237,119 @@ mod_profile_server <- function(
               ns("open_analytics_btn"),
               "Open Analytics Dashboard ->",
               class = "btn-dark btn-sm dms-btn-upper"
+            )
+          )
+        )
+      )
+    })
+
+    output$medical_eval_body <- shiny::renderUI({
+      med_res <- driver_medical_res()
+      if (!isTRUE(med_res$ok) || is.null(med_res$data)) {
+        return(NULL)
+      }
+      m <- med_res$data
+      status_str <- as.character(m$medical_status %||% "UNRECORDED")
+      status_col <- switch(
+        status_str,
+        "FIT" = "#15803D",
+        "CAUTION" = "#B45309",
+        "HOLD" = "#B91C1C",
+        "EXPIRED" = "#B91C1C",
+        "#475569"
+      )
+      cert_txt <- as.character(m$medical_cert_expiry %||% "--")
+      if (!is.null(m$medical_cert_days_remaining)) {
+        d_rem <- as.integer(m$medical_cert_days_remaining)
+        cert_txt <- if (d_rem >= 0) sprintf("%s (%dd left)", cert_txt, d_rem) else sprintf("%s (Expired)", cert_txt)
+      }
+      conds <- vapply(m$monitored_conditions %||% list(), as.character, character(1))
+      conds_txt <- if (length(conds) > 0) paste(conds, collapse = ", ") else "None Declared"
+
+      latest <- m$latest_check
+      bp_txt <- if (!is.null(latest)) {
+        sprintf("%d/%d mmHg (%s)", as.integer(latest$systolic_bp), as.integer(latest$diastolic_bp), as.character(latest$bp_category %||% ""))
+      } else "--"
+      glu_txt <- if (!is.null(latest) && !is.null(latest$blood_glucose_mgdl)) {
+        sprintf("%.0f mg/dL (%s)", as.numeric(latest$blood_glucose_mgdl), as.character(latest$glucose_category %||% ""))
+      } else "Not Tested"
+      sleep_txt <- if (!is.null(latest)) sprintf("%.1f hrs", as.numeric(latest$hours_slept)) else "--"
+      incap_n <- as.integer(m$incapacitation_alerts %||% 0L)
+
+      checks <- m$recent_checks %||% list()
+      check_rows <- if (length(checks) > 0) {
+        lapply(checks, function(c) {
+          c_status <- as.character(c$clearance_status %||% "FIT")
+          c_col <- switch(c_status, "FIT" = "#15803D", "CAUTION" = "#B45309", "HOLD" = "#B91C1C", "#475569")
+          c_glu <- if (!is.null(c$blood_glucose_mgdl)) sprintf("%.0f mg/dL", as.numeric(c$blood_glucose_mgdl)) else "--"
+          c_reasons <- paste(vapply(c$clearance_reasons %||% list(), as.character, character(1)), collapse = "; ")
+          shiny::tags$tr(
+            shiny::tags$td(sub("T", " ", substr(as.character(c$checked_at %||% ""), 1, 16)), class = "dms-mono dms-med-nowrap"),
+            shiny::tags$td(sprintf("%d/%d (%s)", as.integer(c$systolic_bp), as.integer(c$diastolic_bp), as.character(c$bp_category %||% "")), class = "dms-mono dms-med-nowrap"),
+            shiny::tags$td(c_glu, class = "dms-mono dms-med-nowrap"),
+            shiny::tags$td(sprintf("%.1f h", as.numeric(c$hours_slept)), class = "dms-mono dms-med-nowrap"),
+            shiny::tags$td(c_status, style = sprintf("font-weight:700; color:%s;", c_col), class = "dms-mono dms-med-nowrap"),
+            shiny::tags$td(c_reasons)
+          )
+        })
+      } else {
+        list(shiny::tags$tr(shiny::tags$td(colspan = 6, class = "text-muted", "No pre-shift health checks recorded yet.")))
+      }
+
+      bslib::card(
+        class = "mt-3",
+        bslib::card_header(
+          class = "d-flex align-items-center justify-content-between flex-wrap gap-2",
+          shiny::span("MEDICAL EVALUATION & FITNESS CLEARANCE"),
+          shiny::span(
+            sprintf("STATUS: %s", status_str),
+            class = "dms-mono",
+            style = sprintf("font-weight:700; color:%s;", status_col)
+          )
+        ),
+        bslib::card_body(
+          shiny::div(
+            class = "dms-profile-kv-grid mb-3",
+            shiny::div(
+              class = "dms-kv-tile",
+              shiny::div("MONITORED CONDITIONS", class = "dms-meta-label"),
+              shiny::div(conds_txt, class = "dms-kv-val dms-mono")
+            ),
+            shiny::div(
+              class = "dms-kv-tile",
+              shiny::div("MEDICAL CERT EXPIRY", class = "dms-meta-label"),
+              shiny::div(cert_txt, class = "dms-kv-val dms-mono")
+            ),
+            shiny::div(
+              class = "dms-kv-tile",
+              shiny::div("LATEST BLOOD PRESSURE", class = "dms-meta-label"),
+              shiny::div(bp_txt, class = "dms-kv-val dms-mono")
+            ),
+            shiny::div(
+              class = "dms-kv-tile",
+              shiny::div("GLUCOSE / SLEEP / INCAPACITATION", class = "dms-meta-label"),
+              shiny::div(
+                sprintf("%s  |  %s  |  %d Slump Alerts", glu_txt, sleep_txt, incap_n),
+                class = "dms-kv-val dms-mono",
+                style = if (incap_n > 0) "color:#B91C1C; font-weight:700;" else ""
+              )
+            )
+          ),
+          shiny::div(
+            class = "table-responsive",
+            shiny::tags$table(
+              class = "table table-striped align-middle mb-0 dms-med-table",
+              shiny::tags$thead(
+                shiny::tags$tr(
+                  shiny::tags$th("CHECKED AT"),
+                  shiny::tags$th("BLOOD PRESSURE"),
+                  shiny::tags$th("GLUCOSE"),
+                  shiny::tags$th("SLEEP"),
+                  shiny::tags$th("CLEARANCE"),
+                  shiny::tags$th("CLINICAL NOTES / REASONS")
+                )
+              ),
+              shiny::tags$tbody(check_rows)
             )
           )
         )

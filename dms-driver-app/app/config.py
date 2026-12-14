@@ -107,6 +107,12 @@ VOICE_WARNINGS: dict[str, dict[str, object]] = {
         "cooldown_sec": 6.5,
         "notes": [(1100, 140), (880, 140)],
     },
+    "Incapacitation": {
+        "voice_key": "incapacitation",
+        "phrase": "Medical check! Are you okay? Please pull over safely.",
+        "cooldown_sec": 4.0,
+        "notes": [(1700, 180), (1300, 180), (1700, 220)],
+    },
 }
 
 BEHAVIOR_COLORS: dict[str, str] = {
@@ -118,6 +124,7 @@ BEHAVIOR_COLORS: dict[str, str] = {
     "Drinking": "#0F766E",
     "No Driver": "#DC2626",
     "Possible Child": "#D97706",
+    "Incapacitation": "#B91C1C",
     "Calibrating": "#52524E",
 }
 
@@ -163,6 +170,12 @@ VIOLATION_COPY: dict[str, dict[str, str]] = {
         "subtitle": "Driver absent from seat - immediate attention required",
         "accent": "#DC2626",
         "bg": "#FEF2F2",
+    },
+    "Incapacitation": {
+        "title": "EMERGENCY: MEDICAL / INCAPACITATION",
+        "subtitle": "Unresponsive slump or blackout risk detected - pull over safely!",
+        "accent": "#B91C1C",
+        "bg": "#FEE2E2",
     },
     "Possible Child": {
         "title": "ADVISORY: SECONDARY OCCUPANT",

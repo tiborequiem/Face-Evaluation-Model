@@ -837,3 +837,155 @@ def test_gps_telemetry_distance_speed_and_privacy_boundary(client: TestClient) -
 
     emp_summary = client.get(f"/api/employer/drivers/{drv['id']}/summary").json()
     assert emp_summary["driver"]["total_distance_km"] == pytest.approx(2.224, abs=0.05)
+
+
+def test_medical_profile_pre_shift_clearance_and_privacy_boundary(client: TestClient) -> None:
+    from datetime import date, timedelta
+
+    emb = _make_unit_vector(61)
+    emp = client.post(
+        "/api/auth/employer/signup",
+        json={
+            "email": "med.employer@fleet.io",
+            "password": "Password123!",
+            "full_name": "Med Ops",
+            "company_name": "SafeFleet Medical",
+        },
+    ).json()
+    drv = client.post(
+        "/api/auth/driver/signup",
+        json={
+            "email": "med.driver@fleet.io",
+            "password": "Password123!",
+            "full_name": "Med Driver",
+            "license_number": "CDL-MED-1",
+            "years_experience": 5,
+            "employer_id": emp["id"],
+            "face_embedding": emb,
+        },
+    ).json()
+    emp_headers = {"X-User-Id": str(emp["id"])}
+
+    future_exp = (date.today() + timedelta(days=120)).isoformat()
+    prof_res = client.put(
+        f"/api/auth/driver/{drv['id']}/medical-profile",
+        json={
+            "has_hypertension": True,
+            "has_diabetes": True,
+            "has_sleep_apnea": False,
+            "has_vision_correction": True,
+            "sedating_medication": False,
+            "medical_cert_expiry": future_exp,
+            "resting_systolic": 136,
+            "resting_diastolic": 86,
+            "baseline_glucose_mgdl": 130.0,
+            "driver_notes": "Private insulin dosage details",
+        },
+    )
+    assert prof_res.status_code == 200, prof_res.text
+    prof_data = prof_res.json()
+    assert prof_data["has_hypertension"] is True
+    assert prof_data["has_diabetes"] is True
+    assert prof_data["driver_notes"] == "Private insulin dosage details"
+    assert set(prof_data["monitored_conditions"]) == {
+        "Hypertension",
+        "Diabetes",
+        "Corrective Lenses",
+    }
+
+    # 1. Severe hypertension or hypoglycemia produces HOLD and blocks session start (403)
+    hold_chk = client.post(
+        f"/api/auth/driver/{drv['id']}/health-checks",
+        json={
+            "systolic_bp": 184,
+            "diastolic_bp": 122,
+            "blood_glucose_mgdl": 64.0,
+            "heart_rate_bpm": 102,
+            "hours_slept": 6.5,
+            "symptom_dizziness": True,
+        },
+    )
+    assert hold_chk.status_code == 201, hold_chk.text
+    hold_data = hold_chk.json()
+    assert hold_data["clearance_status"] == "HOLD"
+    assert any("Hypertensive" in r for r in hold_data["clearance_reasons"])
+    assert any("Hypoglycemia" in r for r in hold_data["clearance_reasons"])
+
+    blocked_start = client.post(
+        "/api/sessions/start",
+        json={
+            "driver_id": drv["id"],
+            "face_embedding": emb,
+            "health_check_id": hold_data["id"],
+        },
+    )
+    assert blocked_start.status_code == 403
+
+    # 2. CAUTION vitals allowed with advisory
+    caution_chk = client.post(
+        f"/api/auth/driver/{drv['id']}/health-checks",
+        json={
+            "systolic_bp": 144,
+            "diastolic_bp": 90,
+            "blood_glucose_mgdl": 152.0,
+            "heart_rate_bpm": 78,
+            "hours_slept": 5.5,
+        },
+    )
+    assert caution_chk.status_code == 201
+    caution_data = caution_chk.json()
+    assert caution_data["clearance_status"] == "CAUTION"
+
+    ok_start = client.post(
+        "/api/sessions/start",
+        json={
+            "driver_id": drv["id"],
+            "face_embedding": emb,
+            "health_check_id": caution_data["id"],
+        },
+    )
+    assert ok_start.status_code == 201, ok_start.text
+    sid = ok_start.json()["session_id"]
+
+    # 3. Incapacitation telemetry inside ACTIVE session stays hidden from employer until COMPLETED
+    client.post(
+        f"/api/sessions/{sid}/events",
+        json={
+            "events": [
+                {
+                    "behavior": "Incapacitation",
+                    "ear": 0.11,
+                    "head_pose": "P:26.0|Y:1.0|R:2.0",
+                    "confidence": 0.96,
+                    "alert": True,
+                    "duration_sec": 3.0,
+                }
+            ]
+        },
+    )
+    emp_med_active = client.get(
+        f"/api/employer/drivers/{drv['id']}/medical", headers=emp_headers
+    ).json()
+    assert emp_med_active["incapacitation_alerts"] == 0
+    assert "driver_notes" not in emp_med_active
+    assert emp_med_active["medical_status"] == "CAUTION"
+    assert emp_med_active["latest_check"]["systolic_bp"] == 144
+
+    # Completing session surfaces the incapacitation alert cleanly
+    client.post(f"/api/sessions/{sid}/end", json={})
+    emp_med_done = client.get(
+        f"/api/employer/drivers/{drv['id']}/medical", headers=emp_headers
+    ).json()
+    assert emp_med_done["incapacitation_alerts"] == 1
+
+    # Expired medical cert marks driver medical_status EXPIRED
+    expired_date = (date.today() - timedelta(days=5)).isoformat()
+    client.put(
+        f"/api/auth/driver/{drv['id']}/medical-profile",
+        json={"has_hypertension": True, "medical_cert_expiry": expired_date},
+    )
+    dir_rows = client.get(
+        "/api/employer/drivers?scope=my_fleet", headers=emp_headers
+    ).json()
+    row = next(d for d in dir_rows if d["driver_id"] == drv["id"])
+    assert row["medical_status"] == "EXPIRED"

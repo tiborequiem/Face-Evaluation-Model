@@ -238,3 +238,14 @@ api_get_driver_events <- function(
     message = NULL
   )
 }
+
+api_get_driver_medical <- function(driver_id, limit = 20L, user_id = NULL) {
+  path <- sprintf("/api/employer/drivers/%d/medical", as.integer(driver_id))
+  req <- dms_base_request(path, user_id = user_id) |>
+    httr2::req_url_query(limit = as.integer(limit))
+  res <- perform_api_request(req)
+  if (!isTRUE(res$ok)) {
+    return(list(ok = FALSE, data = NULL, message = res$message))
+  }
+  list(ok = TRUE, data = res$data, message = NULL)
+}

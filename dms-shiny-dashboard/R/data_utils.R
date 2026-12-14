@@ -35,7 +35,14 @@ empty_drivers_tibble <- function() {
     identity_match_pct       = numeric(0),
     identity_mismatches      = integer(0),
     top_violation            = character(0),
-    last_completed_at        = character(0)
+    last_completed_at        = character(0),
+    medical_status           = character(0),
+    medical_cert_expiry      = character(0),
+    medical_cert_days        = integer(0),
+    monitored_conditions_lbl = character(0),
+    latest_bp                = character(0),
+    latest_glucose_mgdl      = numeric(0),
+    incapacitation_alerts    = integer(0)
   )
 }
 
@@ -269,6 +276,9 @@ parse_drivers_json <- function(items) {
       as.character(prof_img)
     }
 
+    cond_list <- vapply(d$monitored_conditions %||% list(), as.character, character(1))
+    cond_lbl <- if (length(cond_list) > 0) paste(cond_list, collapse = ", ") else "None Declared"
+
     tibble::tibble(
       driver_id                = as.integer(d$driver_id %||% NA_integer_),
       full_name                = as.character(d$full_name %||% ""),
@@ -293,7 +303,14 @@ parse_drivers_json <- function(items) {
       identity_match_pct       = if (is.null(d$identity_match_pct)) NA_real_ else round(as.numeric(d$identity_match_pct), 1),
       identity_mismatches      = as.integer(d$identity_mismatches %||% 0L),
       top_violation            = if (is.null(d$top_violation)) "None" else as.character(d$top_violation),
-      last_completed_at        = if (is.null(d$last_completed_at)) "--" else as.character(d$last_completed_at)
+      last_completed_at        = if (is.null(d$last_completed_at)) "--" else as.character(d$last_completed_at),
+      medical_status           = as.character(d$medical_status %||% "UNRECORDED"),
+      medical_cert_expiry      = if (is.null(d$medical_cert_expiry)) "--" else as.character(d$medical_cert_expiry),
+      medical_cert_days        = if (is.null(d$medical_cert_days_remaining)) NA_integer_ else as.integer(d$medical_cert_days_remaining),
+      monitored_conditions_lbl = cond_lbl,
+      latest_bp                = if (is.null(d$latest_bp)) "--" else as.character(d$latest_bp),
+      latest_glucose_mgdl      = if (is.null(d$latest_glucose_mgdl)) NA_real_ else round(as.numeric(d$latest_glucose_mgdl), 0),
+      incapacitation_alerts    = as.integer(d$incapacitation_alerts %||% 0L)
     )
   })
   dplyr::bind_rows(rows)

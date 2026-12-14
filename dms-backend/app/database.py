@@ -53,8 +53,44 @@ CREATE TABLE IF NOT EXISTS sessions (
     grade TEXT,
     risk_tier TEXT,
     identity_match_pct REAL,
+    health_check_id INTEGER REFERENCES pre_shift_health_checks(id) ON DELETE SET NULL,
     notes TEXT,
     FOREIGN KEY (driver_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS driver_medical_profiles (
+    driver_id INTEGER PRIMARY KEY,
+    has_hypertension INTEGER NOT NULL DEFAULT 0 CHECK (has_hypertension IN (0, 1)),
+    has_diabetes INTEGER NOT NULL DEFAULT 0 CHECK (has_diabetes IN (0, 1)),
+    has_sleep_apnea INTEGER NOT NULL DEFAULT 0 CHECK (has_sleep_apnea IN (0, 1)),
+    has_vision_correction INTEGER NOT NULL DEFAULT 0 CHECK (has_vision_correction IN (0, 1)),
+    sedating_medication INTEGER NOT NULL DEFAULT 0 CHECK (sedating_medication IN (0, 1)),
+    medical_cert_expiry TEXT,
+    resting_systolic INTEGER,
+    resting_diastolic INTEGER,
+    baseline_glucose_mgdl REAL,
+    driver_notes TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (driver_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS pre_shift_health_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    driver_id INTEGER NOT NULL,
+    session_id TEXT,
+    checked_at TEXT NOT NULL,
+    systolic_bp INTEGER NOT NULL,
+    diastolic_bp INTEGER NOT NULL,
+    blood_glucose_mgdl REAL,
+    heart_rate_bpm INTEGER,
+    hours_slept REAL NOT NULL,
+    symptom_dizziness INTEGER NOT NULL DEFAULT 0 CHECK (symptom_dizziness IN (0, 1)),
+    symptom_vision_blur INTEGER NOT NULL DEFAULT 0 CHECK (symptom_vision_blur IN (0, 1)),
+    symptom_chest_pain INTEGER NOT NULL DEFAULT 0 CHECK (symptom_chest_pain IN (0, 1)),
+    clearance_status TEXT NOT NULL CHECK (clearance_status IN ('FIT', 'CAUTION', 'HOLD')),
+    clearance_reasons TEXT,
+    FOREIGN KEY (driver_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS telemetry_events (
@@ -97,6 +133,7 @@ CREATE INDEX IF NOT EXISTS idx_events_session_ts ON telemetry_events(session_id,
 CREATE INDEX IF NOT EXISTS idx_events_driver_session ON telemetry_events(driver_id, session_id);
 CREATE INDEX IF NOT EXISTS idx_identity_session_ts ON identity_checks(session_id, checked_at);
 CREATE INDEX IF NOT EXISTS idx_identity_driver_session ON identity_checks(driver_id, session_id);
+CREATE INDEX IF NOT EXISTS idx_health_checks_driver_ts ON pre_shift_health_checks(driver_id, checked_at DESC);
 """
 
 
@@ -150,6 +187,10 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sessions ADD COLUMN avg_speed_kmh REAL;")
     if "max_speed_kmh" not in sess_cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN max_speed_kmh REAL;")
+    if "health_check_id" not in sess_cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN health_check_id INTEGER REFERENCES pre_shift_health_checks(id) ON DELETE SET NULL;"
+        )
 
     ev_cols = {
         row["name"]

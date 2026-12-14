@@ -267,11 +267,13 @@ mod_directory_server <- function(id, auth_user, on_select_driver, on_signout) {
           `Employer / Fleet`   = htmltools::htmlEscape(.data$employers_label),
           `License ID`         = htmltools::htmlEscape(.data$license_number),
           `Exp (Yrs)`          = .data$years_experience,
-          `Completed Sessions` = .data$completed_sessions,
+          `Medical`            = .data$medical_status,
+          `BP (mmHg)`          = htmltools::htmlEscape(.data$latest_bp),
+          `Drives`             = .data$completed_sessions,
           `Drive Time`         = .data$drive_time_fmt,
           `Safety Score`       = .data$safety_score,
           `Grade`              = .data$grade,
-          `Identity Match %`   = .data$identity_match_pct,
+          `ID Match %`         = .data$identity_match_pct,
           `Mismatches`         = .data$identity_mismatches,
           `Top Violation`      = htmltools::htmlEscape(.data$top_violation)
         )
@@ -303,8 +305,16 @@ mod_directory_server <- function(id, auth_user, on_select_driver, on_signout) {
           fontWeight = "bold"
         ) |>
         DT::formatStyle(
-          "Identity Match %",
+          "ID Match %",
           color = DT::styleInterval(95, c("#B91C1C", "#15803D")),
+          fontWeight = "bold"
+        ) |>
+        DT::formatStyle(
+          "Medical",
+          color = DT::styleEqual(
+            c("FIT", "CAUTION", "HOLD", "EXPIRED", "UNRECORDED"),
+            c("#15803D", "#B45309", "#B91C1C", "#B91C1C", "#475569")
+          ),
           fontWeight = "bold"
         ) |>
         DT::formatStyle(

@@ -152,11 +152,14 @@ class DriverApiClient:
         self,
         driver_id: int,
         face_embedding: Optional[list[float]] = None,
+        health_check_id: Optional[int] = None,
         notes: Optional[str] = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"driver_id": int(driver_id)}
         if face_embedding is not None:
             payload["face_embedding"] = face_embedding
+        if health_check_id is not None:
+            payload["health_check_id"] = int(health_check_id)
         if notes:
             payload["notes"] = notes
         return self._request("POST", "/api/sessions/start", payload)
@@ -187,3 +190,63 @@ class DriverApiClient:
 
     def list_driver_sessions(self, driver_id: int) -> dict[str, Any]:
         return self._request("GET", f"/api/sessions/driver/{int(driver_id)}")
+
+    def get_medical_profile(self, driver_id: int) -> dict[str, Any]:
+        return self._request("GET", f"/api/auth/driver/{int(driver_id)}/medical-profile")
+
+    def update_medical_profile(
+        self,
+        driver_id: int,
+        *,
+        has_hypertension: bool = False,
+        has_diabetes: bool = False,
+        has_sleep_apnea: bool = False,
+        has_vision_correction: bool = False,
+        sedating_medication: bool = False,
+        medical_cert_expiry: Optional[str] = None,
+        resting_systolic: Optional[int] = None,
+        resting_diastolic: Optional[int] = None,
+        baseline_glucose_mgdl: Optional[float] = None,
+        driver_notes: Optional[str] = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "has_hypertension": bool(has_hypertension),
+            "has_diabetes": bool(has_diabetes),
+            "has_sleep_apnea": bool(has_sleep_apnea),
+            "has_vision_correction": bool(has_vision_correction),
+            "sedating_medication": bool(sedating_medication),
+            "medical_cert_expiry": medical_cert_expiry or None,
+            "resting_systolic": resting_systolic,
+            "resting_diastolic": resting_diastolic,
+            "baseline_glucose_mgdl": baseline_glucose_mgdl,
+            "driver_notes": driver_notes,
+        }
+        return self._request("PUT", f"/api/auth/driver/{int(driver_id)}/medical-profile", payload)
+
+    def submit_pre_shift_health_check(
+        self,
+        driver_id: int,
+        *,
+        systolic_bp: int,
+        diastolic_bp: int,
+        hours_slept: float,
+        blood_glucose_mgdl: Optional[float] = None,
+        heart_rate_bpm: Optional[int] = None,
+        symptom_dizziness: bool = False,
+        symptom_vision_blur: bool = False,
+        symptom_chest_pain: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "systolic_bp": int(systolic_bp),
+            "diastolic_bp": int(diastolic_bp),
+            "hours_slept": float(hours_slept),
+            "blood_glucose_mgdl": blood_glucose_mgdl,
+            "heart_rate_bpm": heart_rate_bpm,
+            "symptom_dizziness": bool(symptom_dizziness),
+            "symptom_vision_blur": bool(symptom_vision_blur),
+            "symptom_chest_pain": bool(symptom_chest_pain),
+        }
+        return self._request("POST", f"/api/auth/driver/{int(driver_id)}/health-checks", payload)
+
+    def list_driver_health_checks(self, driver_id: int, limit: int = 15) -> dict[str, Any]:
+        return self._request("GET", f"/api/auth/driver/{int(driver_id)}/health-checks?limit={int(limit)}")

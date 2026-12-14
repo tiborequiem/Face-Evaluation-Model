@@ -4,11 +4,22 @@ from __future__ import annotations
 
 from collections import defaultdict
 import sqlite3
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import HTTPException, status
 
-from app.schemas import EmployerSummary
+from app.medical import (
+    classify_bp,
+    classify_glucose,
+    compute_overall_medical_status,
+    decode_reasons_json,
+)
+from app.schemas import (
+    EmployerMedicalSummaryOut,
+    EmployerSummary,
+    MedicalProfileOut,
+    PreShiftHealthCheckOut,
+)
 
 
 def employer_display_name(row: sqlite3.Row) -> str:
@@ -161,3 +172,153 @@ def unlink_driver_employer(
             "UPDATE users SET employer_id = ? WHERE id = ?",
             (next_emp_id, driver_id),
         )
+
+
+def row_to_health_check_out(row: sqlite3.Row) -> PreShiftHealthCheckOut:
+    """Serialize a pre_shift_health_checks SQLite row into PreShiftHealthCheckOut."""
+    sys_bp = int(row["systolic_bp"])
+    dia_bp = int(row["diastolic_bp"])
+    glu = float(row["blood_glucose_mgdl"]) if row["blood_glucose_mgdl"] is not None else None
+    return PreShiftHealthCheckOut(
+        id=int(row["id"]),
+        driver_id=int(row["driver_id"]),
+        session_id=row["session_id"],
+        checked_at=str(row["checked_at"]),
+        systolic_bp=sys_bp,
+        diastolic_bp=dia_bp,
+        bp_category=classify_bp(sys_bp, dia_bp),
+        blood_glucose_mgdl=glu,
+        glucose_category=classify_glucose(glu),
+        heart_rate_bpm=int(row["heart_rate_bpm"]) if row["heart_rate_bpm"] is not None else None,
+        hours_slept=float(row["hours_slept"]),
+        symptom_dizziness=bool(row["symptom_dizziness"]),
+        symptom_vision_blur=bool(row["symptom_vision_blur"]),
+        symptom_chest_pain=bool(row["symptom_chest_pain"]),
+        clearance_status=row["clearance_status"],
+        clearance_reasons=decode_reasons_json(row["clearance_reasons"]),
+    )
+
+
+def build_medical_profile_out(
+    driver_id: int,
+    profile_row: Optional[sqlite3.Row],
+    latest_check_row: Optional[sqlite3.Row],
+    *,
+    include_private_notes: bool = True,
+) -> MedicalProfileOut:
+    """Build driver MedicalProfileOut with computed status and certificate days."""
+    summary = compute_overall_medical_status(profile_row, latest_check_row)
+    if profile_row is None:
+        return MedicalProfileOut(
+            driver_id=int(driver_id),
+            medical_status=summary["medical_status"],
+            monitored_conditions=[],
+        )
+    return MedicalProfileOut(
+        driver_id=int(driver_id),
+        has_hypertension=bool(profile_row["has_hypertension"]),
+        has_diabetes=bool(profile_row["has_diabetes"]),
+        has_sleep_apnea=bool(profile_row["has_sleep_apnea"]),
+        has_vision_correction=bool(profile_row["has_vision_correction"]),
+        sedating_medication=bool(profile_row["sedating_medication"]),
+        medical_cert_expiry=summary["medical_cert_expiry"],
+        medical_cert_days_remaining=summary["medical_cert_days_remaining"],
+        resting_systolic=(
+            int(profile_row["resting_systolic"])
+            if profile_row["resting_systolic"] is not None
+            else None
+        ),
+        resting_diastolic=(
+            int(profile_row["resting_diastolic"])
+            if profile_row["resting_diastolic"] is not None
+            else None
+        ),
+        baseline_glucose_mgdl=(
+            float(profile_row["baseline_glucose_mgdl"])
+            if profile_row["baseline_glucose_mgdl"] is not None
+            else None
+        ),
+        driver_notes=profile_row["driver_notes"] if include_private_notes else None,
+        medical_status=summary["medical_status"],
+        monitored_conditions=summary["monitored_conditions"],
+        updated_at=profile_row["updated_at"],
+    )
+
+
+def fetch_medical_snapshots(
+    conn: sqlite3.Connection,
+    driver_ids: list[int],
+) -> dict[int, dict[str, Any]]:
+    """Load medical profiles and pre-shift checks per driver without N+1 queries."""
+    if not driver_ids:
+        return {}
+    placeholders = ",".join("?" for _ in driver_ids)
+    prof_rows = conn.execute(
+        f"SELECT * FROM driver_medical_profiles WHERE driver_id IN ({placeholders})",
+        driver_ids,
+    ).fetchall()
+    prof_map = {int(r["driver_id"]): r for r in prof_rows}
+
+    check_rows = conn.execute(
+        f"""
+        SELECT * FROM pre_shift_health_checks
+        WHERE driver_id IN ({placeholders})
+        ORDER BY checked_at DESC, id DESC
+        """,
+        driver_ids,
+    ).fetchall()
+    checks_map: dict[int, list[sqlite3.Row]] = defaultdict(list)
+    for row in check_rows:
+        checks_map[int(row["driver_id"])].append(row)
+
+    out: dict[int, dict[str, Any]] = {}
+    for did in driver_ids:
+        prof = prof_map.get(did)
+        chks = checks_map.get(did, [])
+        latest = chks[0] if chks else None
+        status_info = compute_overall_medical_status(prof, latest)
+        out[did] = {
+            "profile": prof,
+            "checks": chks,
+            "latest_check": latest,
+            **status_info,
+        }
+    return out
+
+
+def build_employer_medical_summary(
+    conn: sqlite3.Connection,
+    driver_id: int,
+    incapacitation_alerts: int = 0,
+    limit: int = 20,
+) -> EmployerMedicalSummaryOut:
+    """Build employer-facing health clearance summary (excludes private driver_notes)."""
+    snap = fetch_medical_snapshots(conn, [driver_id]).get(driver_id, {})
+    prof: Optional[sqlite3.Row] = snap.get("profile")
+    chks: list[sqlite3.Row] = snap.get("checks", [])[:limit]
+    latest_row = snap.get("latest_check")
+    return EmployerMedicalSummaryOut(
+        driver_id=int(driver_id),
+        medical_status=snap.get("medical_status", "UNRECORDED"),
+        medical_cert_expiry=snap.get("medical_cert_expiry"),
+        medical_cert_days_remaining=snap.get("medical_cert_days_remaining"),
+        monitored_conditions=snap.get("monitored_conditions", []),
+        resting_systolic=(
+            int(prof["resting_systolic"])
+            if prof and prof["resting_systolic"] is not None
+            else None
+        ),
+        resting_diastolic=(
+            int(prof["resting_diastolic"])
+            if prof and prof["resting_diastolic"] is not None
+            else None
+        ),
+        baseline_glucose_mgdl=(
+            float(prof["baseline_glucose_mgdl"])
+            if prof and prof["baseline_glucose_mgdl"] is not None
+            else None
+        ),
+        incapacitation_alerts=int(incapacitation_alerts),
+        latest_check=row_to_health_check_out(latest_row) if latest_row is not None else None,
+        recent_checks=[row_to_health_check_out(r) for r in chks],
+    )

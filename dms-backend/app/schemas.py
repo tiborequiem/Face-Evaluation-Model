@@ -6,6 +6,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.config import FACE_EMBEDDING_DIM
+from app.medical import parse_cert_expiry
 from app.scoring import normalize_behavior, parse_timestamp
 from app.security import normalize_embedding, normalize_profile_image
 
@@ -169,6 +170,7 @@ class SessionStartRequest(BaseModel):
     face_embedding: Optional[list[float]] = Field(
         default=None, min_length=FACE_EMBEDDING_DIM, max_length=FACE_EMBEDDING_DIM
     )
+    health_check_id: Optional[int] = Field(default=None, ge=1)
     notes: Optional[str] = Field(default=None, max_length=500)
 
     @field_validator("face_embedding")
@@ -328,6 +330,107 @@ class DriverDirectoryItem(BaseModel):
     identity_mismatches: int = 0
     top_violation: Optional[str] = None
     last_completed_at: Optional[str] = None
+    medical_status: Literal["FIT", "CAUTION", "HOLD", "EXPIRED", "UNRECORDED"] = "UNRECORDED"
+    medical_cert_expiry: Optional[str] = None
+    medical_cert_days_remaining: Optional[int] = None
+    monitored_conditions: list[str] = []
+    latest_bp: Optional[str] = None
+    latest_glucose_mgdl: Optional[float] = None
+    incapacitation_alerts: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Driver Medical Profiles & Pre-Shift Health Clearance
+# ---------------------------------------------------------------------------
+
+
+class MedicalProfileUpdateRequest(BaseModel):
+    has_hypertension: bool = False
+    has_diabetes: bool = False
+    has_sleep_apnea: bool = False
+    has_vision_correction: bool = False
+    sedating_medication: bool = False
+    medical_cert_expiry: Optional[str] = Field(default=None, max_length=32)
+    resting_systolic: Optional[int] = Field(default=None, ge=60, le=260)
+    resting_diastolic: Optional[int] = Field(default=None, ge=40, le=160)
+    baseline_glucose_mgdl: Optional[float] = Field(default=None, ge=20.0, le=600.0)
+    driver_notes: Optional[str] = Field(default=None, max_length=1000)
+
+    @field_validator("medical_cert_expiry")
+    @classmethod
+    def validate_cert_expiry(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not v.strip():
+            return None
+        iso_date, _, _ = parse_cert_expiry(v)
+        return iso_date
+
+
+class MedicalProfileOut(BaseModel):
+    driver_id: int
+    has_hypertension: bool = False
+    has_diabetes: bool = False
+    has_sleep_apnea: bool = False
+    has_vision_correction: bool = False
+    sedating_medication: bool = False
+    medical_cert_expiry: Optional[str] = None
+    medical_cert_days_remaining: Optional[int] = None
+    resting_systolic: Optional[int] = None
+    resting_diastolic: Optional[int] = None
+    baseline_glucose_mgdl: Optional[float] = None
+    driver_notes: Optional[str] = None
+    medical_status: Literal["FIT", "CAUTION", "HOLD", "EXPIRED", "UNRECORDED"] = "UNRECORDED"
+    monitored_conditions: list[str] = []
+    updated_at: Optional[str] = None
+
+
+class PreShiftHealthCheckRequest(BaseModel):
+    systolic_bp: int = Field(ge=60, le=260)
+    diastolic_bp: int = Field(ge=40, le=160)
+    blood_glucose_mgdl: Optional[float] = Field(default=None, ge=20.0, le=600.0)
+    heart_rate_bpm: Optional[int] = Field(default=None, ge=35, le=220)
+    hours_slept: float = Field(ge=0.0, le=24.0)
+    symptom_dizziness: bool = False
+    symptom_vision_blur: bool = False
+    symptom_chest_pain: bool = False
+
+    @model_validator(mode="after")
+    def validate_bp_order(self) -> "PreShiftHealthCheckRequest":
+        if self.diastolic_bp >= self.systolic_bp:
+            raise ValueError("diastolic_bp must be lower than systolic_bp.")
+        return self
+
+
+class PreShiftHealthCheckOut(BaseModel):
+    id: int
+    driver_id: int
+    session_id: Optional[str] = None
+    checked_at: str
+    systolic_bp: int
+    diastolic_bp: int
+    bp_category: str
+    blood_glucose_mgdl: Optional[float] = None
+    glucose_category: str
+    heart_rate_bpm: Optional[int] = None
+    hours_slept: float
+    symptom_dizziness: bool = False
+    symptom_vision_blur: bool = False
+    symptom_chest_pain: bool = False
+    clearance_status: Literal["FIT", "CAUTION", "HOLD"]
+    clearance_reasons: list[str] = []
+
+
+class EmployerMedicalSummaryOut(BaseModel):
+    driver_id: int
+    medical_status: Literal["FIT", "CAUTION", "HOLD", "EXPIRED", "UNRECORDED"] = "UNRECORDED"
+    medical_cert_expiry: Optional[str] = None
+    medical_cert_days_remaining: Optional[int] = None
+    monitored_conditions: list[str] = []
+    resting_systolic: Optional[int] = None
+    resting_diastolic: Optional[int] = None
+    baseline_glucose_mgdl: Optional[float] = None
+    incapacitation_alerts: int = 0
+    latest_check: Optional[PreShiftHealthCheckOut] = None
+    recent_checks: list[PreShiftHealthCheckOut] = []
 
 
 class ViolationBreakdownItem(BaseModel):

@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import sqlite3
 
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, HTTPException, Query, Response, status
 
 from app.config import SFACE_COSINE_THRESHOLD
 from app.database import get_connection
+from app.medical import evaluate_pre_shift_clearance
 from app.relations import (
+    build_medical_profile_out,
     fetch_driver_employers_map,
+    fetch_medical_snapshots,
     link_driver_employer,
     require_employer_row,
+    row_to_health_check_out,
     unlink_driver_employer,
 )
 from app.schemas import (
@@ -24,6 +29,10 @@ from app.schemas import (
     FaceVerifyRequest,
     FaceVerifyResponse,
     LoginRequest,
+    MedicalProfileOut,
+    MedicalProfileUpdateRequest,
+    PreShiftHealthCheckOut,
+    PreShiftHealthCheckRequest,
     UserPublic,
 )
 from app.security import (
@@ -362,3 +371,179 @@ def verify_face(payload: FaceVerifyRequest) -> FaceVerifyResponse:
         threshold=SFACE_COSINE_THRESHOLD,
         checked_at=_utc_now_iso(),
     )
+
+
+def _require_driver_row(conn: sqlite3.Connection, driver_id: int) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT id, role FROM users WHERE id = ?", (driver_id,)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Driver {driver_id} not found.",
+        )
+    if row["role"] != "driver":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"User {driver_id} is not a driver account.",
+        )
+    return row
+
+
+@router.get("/driver/{driver_id}/medical-profile", response_model=MedicalProfileOut)
+def get_driver_medical_profile(driver_id: int) -> MedicalProfileOut:
+    """Return a driver's stored medical profile, conditions, cert expiry, and status."""
+    with get_connection() as conn:
+        _require_driver_row(conn, driver_id)
+        snap = fetch_medical_snapshots(conn, [driver_id]).get(driver_id, {})
+        return build_medical_profile_out(
+            driver_id,
+            snap.get("profile"),
+            snap.get("latest_check"),
+            include_private_notes=True,
+        )
+
+
+@router.put("/driver/{driver_id}/medical-profile", response_model=MedicalProfileOut)
+def update_driver_medical_profile(
+    driver_id: int, payload: MedicalProfileUpdateRequest
+) -> MedicalProfileOut:
+    """Create or update a driver's chronic health profile and medical certificate expiry."""
+    updated_at = _utc_now_iso()
+    with get_connection() as conn:
+        _require_driver_row(conn, driver_id)
+        if (
+            payload.resting_systolic is not None
+            and payload.resting_diastolic is not None
+            and payload.resting_diastolic >= payload.resting_systolic
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="resting_diastolic must be lower than resting_systolic.",
+            )
+        conn.execute(
+            """
+            INSERT INTO driver_medical_profiles (
+                driver_id, has_hypertension, has_diabetes, has_sleep_apnea,
+                has_vision_correction, sedating_medication, medical_cert_expiry,
+                resting_systolic, resting_diastolic, baseline_glucose_mgdl,
+                driver_notes, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(driver_id) DO UPDATE SET
+                has_hypertension = excluded.has_hypertension,
+                has_diabetes = excluded.has_diabetes,
+                has_sleep_apnea = excluded.has_sleep_apnea,
+                has_vision_correction = excluded.has_vision_correction,
+                sedating_medication = excluded.sedating_medication,
+                medical_cert_expiry = excluded.medical_cert_expiry,
+                resting_systolic = excluded.resting_systolic,
+                resting_diastolic = excluded.resting_diastolic,
+                baseline_glucose_mgdl = excluded.baseline_glucose_mgdl,
+                driver_notes = excluded.driver_notes,
+                updated_at = excluded.updated_at
+            """,
+            (
+                driver_id,
+                int(payload.has_hypertension),
+                int(payload.has_diabetes),
+                int(payload.has_sleep_apnea),
+                int(payload.has_vision_correction),
+                int(payload.sedating_medication),
+                payload.medical_cert_expiry,
+                payload.resting_systolic,
+                payload.resting_diastolic,
+                payload.baseline_glucose_mgdl,
+                payload.driver_notes.strip() if payload.driver_notes else None,
+                updated_at,
+            ),
+        )
+        snap = fetch_medical_snapshots(conn, [driver_id]).get(driver_id, {})
+        return build_medical_profile_out(
+            driver_id,
+            snap.get("profile"),
+            snap.get("latest_check"),
+            include_private_notes=True,
+        )
+
+
+@router.post(
+    "/driver/{driver_id}/health-checks",
+    response_model=PreShiftHealthCheckOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_pre_shift_health_check(
+    driver_id: int, payload: PreShiftHealthCheckRequest
+) -> PreShiftHealthCheckOut:
+    """Record a pre-shift blood pressure / glucose / sleep check and evaluate clearance."""
+    checked_at = _utc_now_iso()
+    with get_connection() as conn:
+        _require_driver_row(conn, driver_id)
+        prof = conn.execute(
+            "SELECT * FROM driver_medical_profiles WHERE driver_id = ?",
+            (driver_id,),
+        ).fetchone()
+        eval_res = evaluate_pre_shift_clearance(
+            systolic_bp=payload.systolic_bp,
+            diastolic_bp=payload.diastolic_bp,
+            blood_glucose_mgdl=payload.blood_glucose_mgdl,
+            hours_slept=payload.hours_slept,
+            heart_rate_bpm=payload.heart_rate_bpm,
+            symptom_dizziness=payload.symptom_dizziness,
+            symptom_vision_blur=payload.symptom_vision_blur,
+            symptom_chest_pain=payload.symptom_chest_pain,
+            medical_cert_expiry=prof["medical_cert_expiry"] if prof else None,
+            has_diabetes=bool(prof["has_diabetes"]) if prof else False,
+            sedating_medication=bool(prof["sedating_medication"]) if prof else False,
+        )
+        cursor = conn.execute(
+            """
+            INSERT INTO pre_shift_health_checks (
+                driver_id, session_id, checked_at, systolic_bp, diastolic_bp,
+                blood_glucose_mgdl, heart_rate_bpm, hours_slept,
+                symptom_dizziness, symptom_vision_blur, symptom_chest_pain,
+                clearance_status, clearance_reasons
+            )
+            VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                driver_id,
+                checked_at,
+                payload.systolic_bp,
+                payload.diastolic_bp,
+                payload.blood_glucose_mgdl,
+                payload.heart_rate_bpm,
+                payload.hours_slept,
+                int(payload.symptom_dizziness),
+                int(payload.symptom_vision_blur),
+                int(payload.symptom_chest_pain),
+                eval_res["clearance_status"],
+                json.dumps(eval_res["reasons"]),
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM pre_shift_health_checks WHERE id = ?", (cursor.lastrowid,)
+        ).fetchone()
+        return row_to_health_check_out(row)
+
+
+@router.get(
+    "/driver/{driver_id}/health-checks",
+    response_model=list[PreShiftHealthCheckOut],
+)
+def list_driver_health_checks(
+    driver_id: int, limit: int = Query(default=20, ge=1, le=100)
+) -> list[PreShiftHealthCheckOut]:
+    """List a driver's recent pre-shift wellness checks (newest first)."""
+    with get_connection() as conn:
+        _require_driver_row(conn, driver_id)
+        rows = conn.execute(
+            """
+            SELECT * FROM pre_shift_health_checks
+            WHERE driver_id = ?
+            ORDER BY checked_at DESC, id DESC
+            LIMIT ?
+            """,
+            (driver_id, limit),
+        ).fetchall()
+    return [row_to_health_check_out(r) for r in rows]
